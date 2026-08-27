@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""loose-ends — a to-do list that both you and your AI agents can write to.
+
+The whole store is ONE markdown file. No server, no database, no daemon. That
+is the point: an agent appends to it over SSH, you edit it by hand in Obsidian
+or vim, a sync tool carries it between machines, and neither side needs to know
+the other exists.
+
+  loose-ends                          # open items, highest priority first
+  loose-ends list [--done] [--source S] [-q text] [--tag t] [--details]
+  loose-ends add "text" [-d details] [-p urgent|high|normal|low|someday]
+                        [-t tag ...] [--source claude]
+  loose-ends done ID [ID ...]         # ids may be any unique prefix
+  loose-ends reopen ID [ID ...]
+  loose-ends rm ID [ID ...]
+  loose-ends prio ID [ID ...] TIER
+  loose-ends set ID [-t "new text"] [-d "details"] [--append] [--tag t ...]
+  loose-ends json [--done]            # for scripts and agents
+  loose-ends import-json FILE         # merge rows from another tracker
+
+The file stays hand-editable. Write a bare `- [ ] something` line under
+"## Open" in any editor and the next command adopts it and assigns it an id.
+
+Set LOOSE_ENDS_FILE to put the list wherever your notes live.
+Standard library only.
+"""
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sys
+
+FILE = os.environ.get("LOOSE_ENDS_FILE") or os.path.expanduser(
+    "~/loose-ends.md")
+LOCK = os.path.expanduser("~/.cache/loose-ends.lock")   # per-machine; never inside the synced folder
+TIERS = ["urgent", "high", "normal", "low", "someday"]
+RANK = {t: n for n, t in enumerate(TIERS)}
+TIER_LABEL = {"urgent": "URGENT — this week / blocking", "high": "HIGH", "normal": "NORMAL",
+              "low": "LOW — parked, cheap, or blocked on something else", "someday": "SOMEDAY — ideas"}
+
+HEADER = """---
+name: loose-ends
+description: "Shared loose-ends list. Edited by the `loose-ends` CLI; safe to edit by hand."
+tags:
+  - loose-ends
+---
+# Loose ends
+
+One list, shared between a human and any number of agents. Agents append here
+before ending a turn with anything half-done; you ask "what is unfinished" and
+get this back.
+
+Priority tiers `[urgent]` > `[high]` > normal > `[low]` > `[someday]` (sorted
+that way), `\u00d7N` = filed N times, `\u21b3` = details.
+`loose-ends prio ID tier` re-ranks.
+
+"""
+
+_ITEM = re.compile(
+    r"^- \[(?P<x>[ xX])\] (?:`(?P<id>[0-9a-f]{6,12})` )?"
+    r"(?:\*\*\[(?P<prio>urgent|high|low|someday)\]\*\* )?"
+    r"(?P<text>.*?)"
+    r"(?: — _(?P<source>[^,]+?), (?P<created>\d{4}-\d{2}-\d{2})"
+    r"(?: → done (?P<done>\d{4}-\d{2}-\d{2}))?_)?"
+    r"(?P<tags>(?: #[\w.,/-]+)*)"
+    r"(?: ×(?P<count>\d+))?\s*$")
+_DETAIL = re.compile(r"^\s{2,}↳ ?(?P<d>.*)$")
+
+
+def _today():
+    return dt.date.today().isoformat()
+
+
+def _new_id(text, stable=False):
+    """stable=True: the same text always gets the same id, so a hand-typed
+    line without an id is addressable before any command has persisted it."""
+    salt = "" if stable else dt.datetime.now().isoformat()
+    return hashlib.sha1(f"{text}{salt}".encode()).hexdigest()[:8]
+
+
+def _norm(text):
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+# ------------------------------------------------------------------ file i/o
+def load():
+    """-> (items, preamble). Items keep file order; preamble = everything
+    above the first '## ' heading (frontmatter + intro), kept verbatim."""
+    try:
+        body = open(FILE, encoding="utf-8").read()
+    except OSError:
+        return [], HEADER
+    lines = body.splitlines()
+    pre, items, cur, section = [], [], None, None
+    seen_heading = False
+    for ln in lines:
+        if ln.startswith("## "):
+            seen_heading = True
+            section = ln[3:].strip().lower()
+            cur = None
+            continue
+        if not seen_heading:
+            pre.append(ln)
+            continue
+        m = _ITEM.match(ln)
+        if m:
+            cur = {
+                "id": m["id"] or _new_id(m["text"], stable=True),
+                "text": m["text"].strip(),
+                "details": "",
+                "source": (m["source"] or "user").strip(),
+                "status": "done" if (m["x"] != " " or section == "done") else "open",
+                "priority": m["prio"] or "normal",
+                "tags": [x for t in (m["tags"] or "").split() for x in t[1:].split(",") if x],
+                "count": int(m["count"] or 1),
+                "created_at": m["created"] or _today(),
+                "done_at": m["done"] or "",
+            }
+            if cur["status"] == "done" and not cur["done_at"]:
+                cur["done_at"] = _today()
+            items.append(cur)
+            continue
+        d = _DETAIL.match(ln)
+        if d and cur is not None:
+            cur["details"] = (cur["details"] + "\n" + d["d"]).strip()
+            continue
+        box = re.match(r"^- \[([ xX])\] (.*)$", ln)
+        if box:
+            # a hand-written or oddly formatted line: adopt it rather than lose it
+            cur = {"id": _new_id(box.group(2), stable=True), "text": box.group(2).strip(), "details": "",
+                   "source": "user", "status": "done" if (box.group(1) != " " or section == "done") else "open",
+                   "priority": "normal", "tags": [], "count": 1,
+                   "created_at": _today(), "done_at": _today() if section == "done" else ""}
+            items.append(cur)
+            continue
+        if ln.strip() and cur is not None:
+            cur["details"] = (cur["details"] + "\n" + ln.strip()).strip()
+    preamble = "\n".join(pre).rstrip("\n") + "\n\n" if pre else HEADER
+    return items, preamble
+
+
+def _fmt(it):
+    x = "x" if it["status"] == "done" else " "
+    prio = f"**[{it['priority']}]** " if it["priority"] in TIERS and it["priority"] != "normal" else ""
+    when = f" — _{it['source']}, {it['created_at']}"
+    if it["status"] == "done":
+        when += f" → done {it['done_at'] or _today()}"
+    when += "_"
+    tags = "".join(f" #{t}" for t in it["tags"] if t)
+    cnt = f" ×{it['count']}" if it.get("count", 1) > 1 else ""
+    out = [f"- [{x}] `{it['id']}` {prio}{it['text']}{when}{tags}{cnt}"]
+    for dl in (it.get("details") or "").splitlines():
+        if dl.strip():
+            out.append(f"    ↳ {dl.strip()}")
+    return "\n".join(out)
+
+
+def save(items, preamble):
+    opn = sorted([i for i in items if i["status"] == "open"],
+                 key=lambda i: (RANK.get(i["priority"], 2), i["created_at"], i["id"]))
+    done = sorted([i for i in items if i["status"] == "done"],
+                  key=lambda i: (i["done_at"], i["created_at"]), reverse=True)
+    parts = [preamble.rstrip("\n"), "", f"## Open ({len(opn)})", ""]
+    parts += [_fmt(i) for i in opn] or ["_nothing open_"]
+    parts += ["", f"## Done ({len(done)})", ""]
+    parts += [_fmt(i) for i in done] or ["_nothing yet_"]
+    tmp = FILE + ".tmp"
+    os.makedirs(os.path.dirname(FILE), exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(parts) + "\n")
+    os.replace(tmp, FILE)
+
+
+class locked:
+    def __enter__(self):
+        os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+        self.f = open(LOCK, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+# ------------------------------------------------------------------ commands
+def _find(items, ident):
+    hits = [i for i in items if i["id"] == ident or i["id"].startswith(ident)]
+    if len(hits) != 1:
+        sys.exit(f"{'no' if not hits else 'ambiguous'} loose end matching {ident!r}")
+    return hits[0]
+
+
+def _select(items, status, source=None, query=None, tag=None):
+    out = [i for i in items if i["status"] == status]
+    if source:
+        out = [i for i in out if i["source"] == source]
+    if query:
+        q = query.lower()
+        out = [i for i in out if q in i["text"].lower() or q in (i["details"] or "").lower()]
+    if tag:
+        out = [i for i in out if tag in i["tags"]]
+    if status == "open":
+        out.sort(key=lambda i: (RANK.get(i["priority"], 2), i["created_at"], i["id"]))
+    else:
+        out.sort(key=lambda i: (i["done_at"], i["created_at"]), reverse=True)
+    return out
+
+
+def cmd_add(a):
+    with locked():
+        items, pre = load()
+        for it in items:
+            if it["status"] == "open" and _norm(it["text"]) == _norm(a.text):
+                it["count"] = it.get("count", 1) + 1
+                if a.details and a.details not in (it["details"] or ""):
+                    it["details"] = (it["details"] + "\n" + a.details).strip()
+                for t in a.tag:
+                    if t not in it["tags"]:
+                        it["tags"].append(t)
+                if RANK.get(a.priority, 2) < RANK.get(it["priority"], 2):
+                    it["priority"] = a.priority
+                save(items, pre)
+                print(f"bumped {it['id']}: {it['text']}")
+                return
+        it = {"id": _new_id(a.text), "text": a.text.strip(), "details": a.details or "",
+              "source": a.source, "status": "open", "priority": a.priority,
+              "tags": list(dict.fromkeys(a.tag)), "count": 1,
+              "created_at": _today(), "done_at": ""}
+        items.append(it)
+        save(items, pre)
+        print(f"added {it['id']}: {it['text']}")
+
+
+def cmd_mark(a):
+    with locked():
+        items, pre = load()
+        for ident in a.ids:
+            it = _find(items, ident)
+            if a.cmd == "done":
+                it["status"], it["done_at"] = "done", _today()
+            elif a.cmd == "reopen":
+                it["status"], it["done_at"] = "open", ""
+            else:
+                items.remove(it)
+                print(f"removed {it['id']}: {it['text']}")
+                continue
+            print(f"{a.cmd}: {it['id']} {it['text']}")
+        save(items, pre)
+
+
+def cmd_prio(a):
+    with locked():
+        items, pre = load()
+        for ident in a.ids:
+            it = _find(items, ident)
+            it["priority"] = a.tier
+            print(f"{a.tier}: {it['id']} {it['text'][:90]}")
+        save(items, pre)
+
+
+def cmd_set(a):
+    with locked():
+        items, pre = load()
+        it = _find(items, a.id)
+        if a.text:
+            it["text"] = a.text.strip().replace("\n", " ")
+        if a.details is not None:
+            it["details"] = (it["details"] + "\n" + a.details).strip() if a.append else a.details.strip()
+        for t in a.tag:
+            if t not in it["tags"]:
+                it["tags"].append(t)
+        save(items, pre)
+        print(f"set: {it['id']} {it['text'][:90]}")
+
+
+def cmd_list(a):
+    items, _ = load()
+    status = "done" if getattr(a, "done", False) else "open"
+    sel = _select(items, status, getattr(a, "source", None),
+                  getattr(a, "query", None), getattr(a, "tag", None))
+    last = None
+    for it in sel:
+        if status == "open" and it["priority"] != last:
+            last = it["priority"]
+            print(f"\n## {TIER_LABEL.get(last, last)}")
+        cnt = f" x{it['count']}" if it.get("count", 1) > 1 else ""
+        tags = "".join(f" #{t}" for t in it["tags"])
+        print(f"[{it['priority'][0]}] {it['id']}  {it['text']}  ({it['source']}, {it['created_at']}{cnt}){tags}")
+        if getattr(a, "details", False) and it.get("details"):
+            print("      " + it["details"].replace("\n", "\n      ")[:600])
+    print(f"-- {len(sel)} {status} item(s)  ({FILE})")
+
+
+def cmd_json(a):
+    items, _ = load()
+    sel = _select(items, "done" if a.done else "open", a.source)
+    print(json.dumps({"count": len(sel), "items": sel}, indent=1, ensure_ascii=False))
+
+
+def cmd_import(a):
+    rows = json.load(open(a.file, encoding="utf-8"))
+    with locked():
+        items, pre = load()
+        have = {i["id"] for i in items}
+        n = 0
+        for r in rows:
+            if r.get("id") in have:
+                continue
+            tags = r.get("tags") or []
+            if isinstance(tags, str):
+                try:
+                    tags = json.loads(tags)
+                except ValueError:
+                    tags = [t for t in tags.split(",") if t]
+            tags = [x for t in tags for x in str(t).split(",") if x]
+            items.append({
+                "id": r.get("id") or _new_id(r.get("text", "")),
+                "text": (r.get("text") or "").strip().replace("\n", " "),
+                "details": (r.get("details") or "").strip(),
+                "source": r.get("source") or "user",
+                "status": "done" if r.get("status") == "done" else "open",
+                "priority": r.get("priority") or "normal",
+                "tags": [str(t) for t in tags],
+                "count": int(r.get("count") or 1),
+                "created_at": str(r.get("created_at") or _today())[:10],
+                "done_at": str(r.get("done_at") or "")[:10],
+            })
+            n += 1
+        save(items, pre)
+    print(f"imported {n} row(s) -> {FILE}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="loose-ends", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("list"); p.add_argument("--done", action="store_true"); p.add_argument("--source")
+    p.add_argument("-q", "--query"); p.add_argument("--tag"); p.add_argument("--details", action="store_true")
+    p = sub.add_parser("json"); p.add_argument("--done", action="store_true"); p.add_argument("--source")
+    p = sub.add_parser("add"); p.add_argument("text"); p.add_argument("-d", "--details")
+    p.add_argument("-p", "--priority", default="normal", choices=TIERS)
+    p.add_argument("-t", "--tag", action="append", default=[]); p.add_argument("--source", default="claude")
+    for c in ("done", "reopen", "rm"):
+        sub.add_parser(c).add_argument("ids", nargs="+")
+    sub.add_parser("import-json").add_argument("file")
+    p = sub.add_parser("prio"); p.add_argument("ids", nargs="+"); p.add_argument("tier", choices=TIERS)
+    p = sub.add_parser("set"); p.add_argument("id"); p.add_argument("-t", "--text"); p.add_argument("-d", "--details")
+    p.add_argument("--append", action="store_true"); p.add_argument("--tag", action="append", default=[])
+    a = ap.parse_args()
+
+    if a.cmd in (None, "list"):
+        cmd_list(a)
+    elif a.cmd == "json":
+        cmd_json(a)
+    elif a.cmd == "add":
+        cmd_add(a)
+    elif a.cmd in ("done", "reopen", "rm"):
+        cmd_mark(a)
+    elif a.cmd == "import-json":
+        cmd_import(a)
+    elif a.cmd == "prio":
+        cmd_prio(a)
+    elif a.cmd == "set":
+        cmd_set(a)
+
+
+if __name__ == "__main__":
+    main()
