@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""Tests for loose-ends.
+
+The store is a file the tool rewrites completely on every command, and a human
+edits by hand in between. So the tests care about two things above all:
+nothing a human typed is ever lost, and two writers never clobber each other.
+
+    python3 -m unittest -v test_loose_ends
+"""
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent / "loose-ends"
+
+
+def _load_module():
+    loader = importlib.machinery.SourceFileLoader("looseends", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("looseends", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+le = _load_module()
+TODAY = dt.date.today().isoformat()
+
+
+def days_ago(n):
+    return (dt.date.today() - dt.timedelta(days=n)).isoformat()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.file = self.dir / "list.md"
+        self.addCleanup(self.tmp.cleanup)
+
+    def env(self):
+        e = dict(os.environ)
+        e.update(LOOSE_ENDS_FILE=str(self.file),
+                 XDG_CONFIG_HOME=str(self.dir / "cfg"),   # never read the dev's real config
+                 XDG_CACHE_HOME=str(self.dir / "cache"),
+                 NO_COLOR="1")
+        return e
+
+    def run_cli(self, *args, check=True, stdin=None):
+        p = subprocess.run([sys.executable, str(SCRIPT), *args], env=self.env(),
+                           capture_output=True, text=True, input=stdin)
+        if check and p.returncode != 0:
+            self.fail(f"loose-ends {' '.join(args)} failed: {p.stderr}")
+        return p
+
+    def add(self, *args):
+        """-> the id of the item just added or bumped."""
+        return self.run_cli("add", *args).stdout.split()[1].rstrip(":")
+
+    def body(self):
+        return self.file.read_text(encoding="utf-8")
+
+    def items(self):
+        return json.loads(self.run_cli("json", "--all").stdout)["items"]
+
+    def by_text(self, text):
+        return next(i for i in self.items() if i["text"] == text)
+
+
+class TestBasics(Base):
+    def test_add_list_done_roundtrip(self):
+        ident = self.add("ship the thing", "-p", "high", "-t", "work")
+        self.assertIn("ship the thing", self.run_cli().stdout)
+        self.run_cli("done", ident)
+        self.assertNotIn("ship the thing", self.run_cli().stdout)
+        self.assertIn("ship the thing", self.run_cli("list", "--done").stdout)
+        it = self.by_text("ship the thing")
+        self.assertEqual((it["status"], it["priority"], it["tags"], it["done_at"]),
+                         ("done", "high", ["work"], TODAY))
+
+    def test_id_prefix_and_ambiguity(self):
+        ident = self.add("prefix target")
+        self.run_cli("done", ident[:4])
+        self.assertEqual(self.by_text("prefix target")["status"], "done")
+        p = self.run_cli("done", "zzzzzzzz", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("no loose end", p.stderr)
+
+    def test_duplicate_add_bumps_and_merges(self):
+        self.run_cli("add", "buy milk", "-t", "errands")
+        self.run_cli("add", "  BUY   MILK ", "-t", "shop", "-d", "oat", "-p", "urgent")
+        items = [i for i in self.items() if i["status"] == "open"]
+        self.assertEqual(len(items), 1)
+        it = items[0]
+        self.assertEqual(it["count"], 2)
+        self.assertEqual(it["priority"], "urgent", "a re-file at higher priority should promote")
+        self.assertEqual(it["tags"], ["errands", "shop"])
+        self.assertIn("oat", it["details"])
+        self.assertIn("×2", self.body())
+
+    def test_priority_sort_order(self):
+        for tier in ("someday", "urgent", "normal", "low", "high"):
+            self.run_cli("add", f"item {tier}", "-p", tier)
+        got = [i["priority"] for i in self.items() if i["status"] == "open"]
+        self.assertEqual(got, le.TIERS)
+
+    def test_details_and_stdin(self):
+        ident = self.run_cli("add", "with notes", "-d", "-", stdin="line one\nline two\n").stdout.split()[1].rstrip(":")
+        self.assertEqual(self.by_text("with notes")["details"], "line one\nline two")
+        self.run_cli("set", ident, "-d", "line three", "--append")
+        self.assertIn("line three", self.by_text("with notes")["details"])
+        self.assertIn("    ↳ line one", self.body())
+
+    def test_reopen_and_rm(self):
+        ident = self.add("temporary")
+        self.run_cli("done", ident)
+        self.run_cli("reopen", ident)
+        self.assertEqual(self.by_text("temporary")["status"], "open")
+        self.run_cli("rm", ident)
+        self.assertEqual(self.items(), [])
+
+    def test_rm_survives_reconcile(self):
+        """rm must not be undone by the merge-with-disk on write."""
+        ident = self.add("delete me")
+        self.run_cli("rm", ident)
+        self.run_cli("add", "something else")
+        self.assertNotIn("delete me", self.body())
+
+    def test_missing_and_empty_file(self):
+        self.assertIn("0 open", self.run_cli().stdout)
+        self.assertIn("nothing open", self.run_cli("next").stdout)
+        self.file.write_text("", encoding="utf-8")
+        self.assertIn("0 open", self.run_cli().stdout)
+
+    def test_path_and_version(self):
+        self.assertEqual(self.run_cli("path").stdout.strip(), str(self.file))
+        self.assertIn(le.__version__, self.run_cli("--version").stdout)
+
+
+class TestHumanEdits(Base):
+    """The file is edited by hand between commands. Nothing may be lost."""
+
+    def test_adopts_bare_handwritten_line(self):
+        self.file.write_text("# Loose ends\n\n## Open (1)\n\n- [ ] fix the sink\n",
+                             encoding="utf-8")
+        self.assertIn("fix the sink", self.run_cli().stdout)
+        self.run_cli("add", "unrelated")
+        it = self.by_text("fix the sink")
+        self.assertEqual(it["source"], "user")
+        self.assertIn(f"`{it['id']}`", self.body())
+
+    def test_handwritten_id_is_stable_before_it_is_written(self):
+        self.file.write_text("# L\n\n## Open (1)\n\n- [ ] stable id please\n", encoding="utf-8")
+        first = self.by_text("stable id please")["id"]
+        self.assertEqual(self.by_text("stable id please")["id"], first)
+        self.run_cli("done", first)          # addressable before it was ever persisted
+        self.assertEqual(self.by_text("stable id please")["status"], "done")
+
+    def test_foreign_section_is_preserved(self):
+        self.file.write_text(
+            "# L\n\n## Open (0)\n\n_nothing open_\n\n## Done (0)\n\n_nothing yet_\n"
+            "\n## Notes\n\nsomething I typed that is not a task\n- a bullet\n",
+            encoding="utf-8")
+        self.run_cli("add", "new item")
+        body = self.body()
+        self.assertIn("something I typed that is not a task", body)
+        self.assertIn("- a bullet", body)
+        self.assertIn("## Notes", body)
+
+    def test_stray_prose_is_not_eaten_into_an_item(self):
+        self.file.write_text(
+            "# L\n\n## Open (1)\n\n- [ ] `aaaaaaaa` real task — _user, 2026-01-01_\n"
+            "a stray unindented line\n", encoding="utf-8")
+        self.run_cli("add", "other")
+        self.assertIn("a stray unindented line", self.body())
+        self.assertNotIn("stray", self.by_text("real task")["details"])
+
+    def test_indented_continuation_becomes_details(self):
+        self.file.write_text(
+            "# L\n\n## Open (1)\n\n- [ ] `bbbbbbbb` task — _user, 2026-01-01_\n"
+            "    ↳ with an arrow\n    and without one\n", encoding="utf-8")
+        d = self.by_text("task")["details"]
+        self.assertIn("with an arrow", d)
+        self.assertIn("and without one", d)
+
+    def test_checked_box_by_hand_counts_as_done(self):
+        self.file.write_text("# L\n\n## Open (1)\n\n- [x] `cccccccc` I did this — _user, 2026-01-01_\n",
+                             encoding="utf-8")
+        self.assertEqual(self.by_text("I did this")["status"], "done")
+
+    def test_explicit_normal_tier_parses(self):
+        self.file.write_text(
+            "# L\n\n## Open (1)\n\n- [ ] `dddddddd` **[normal]** plain — _user, 2026-01-01_\n",
+            encoding="utf-8")
+        it = self.by_text("plain")
+        self.assertEqual(it["priority"], "normal")
+        self.assertNotIn("[normal]", it["text"])
+
+    def test_write_is_idempotent(self):
+        self.run_cli("add", "one", "-p", "high", "-t", "a", "-d", "note")
+        self.run_cli("add", "two")
+        self.run_cli("add", "three", "-p", "someday")
+        first = self.body()
+        self.run_cli("list")
+        self.run_cli("add", "three", "-p", "someday")   # a bump changes ×N, so re-read instead
+        second = self.body()
+        self.assertIn("×2", second)
+        # a pure read must never rewrite the file
+        before = self.body()
+        self.run_cli()
+        self.run_cli("stats")
+        self.run_cli("json")
+        self.assertEqual(self.body(), before)
+        self.assertTrue(first.startswith("---") or first.startswith("#"))
+
+    def test_a_write_never_edits_an_item_it_was_not_asked_to_touch(self):
+        """Every command rewrites the whole file. Bystander items must come out
+        byte-identical — including notes that repeat a line on purpose."""
+        untouched = ("- [ ] `eeeeeeee` **[high]** bystander — _user, 2026-01-01_ #keep ×3\n"
+                     "    ↳ status: waiting\n"
+                     "    ↳ retried, no change\n"
+                     "    ↳ status: waiting\n")
+        self.file.write_text(f"# L\n\n## Open (1)\n\n{untouched}", encoding="utf-8")
+        for cmd in (("add", "unrelated one"), ("add", "unrelated two", "-p", "urgent"),
+                    ("prio", "eeeeeeee", "high"), ("done", "unrelated"), ("merge",)):
+            self.run_cli(*cmd, check=False)
+            self.assertIn(untouched, self.body(),
+                          f"`{' '.join(cmd)}` rewrote a bystander item")
+
+    def test_unicode_and_markdown_in_text_survives(self):
+        text = "café — ship `code` with #hash and — dashes"
+        self.run_cli("add", text)
+        self.assertEqual(self.by_text(text)["text"], text)
+
+
+class TestConcurrency(Base):
+    def test_parallel_writers_do_not_lose_items(self):
+        """Eight processes adding at once on one machine: the flock has to hold."""
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(lambda n: self.run_cli("add", f"parallel {n}"), range(8)))
+        texts = {i["text"] for i in self.items()}
+        for n in range(8):
+            self.assertIn(f"parallel {n}", texts)
+
+    def test_write_reconciles_with_a_change_made_underneath_it(self):
+        """A sync daemon replaces the file while a command is mid-flight. The
+        lock cannot help — the other writer was on another machine."""
+        self.run_cli("add", "mine")
+        with le.Store(str(self.file)) as s:
+            s.items[0]["priority"] = "urgent"
+            s.authoritative.add(s.items[0]["id"])
+            # ... meanwhile, the sync daemon lands another machine's version:
+            other, pre, extra = le.read(str(self.file))
+            other.append({"id": "99999999", "text": "theirs", "details": "", "source": "other",
+                          "status": "open", "priority": "high", "tags": [], "count": 1,
+                          "created_at": TODAY, "done_at": ""})
+            le.write(str(self.file), other, pre, extra)
+        texts = {i["text"] for i in self.items()}
+        self.assertEqual(texts, {"mine", "theirs"}, "neither writer may be dropped")
+        self.assertEqual(self.by_text("mine")["priority"], "urgent",
+                         "the touched item keeps the edit this command made")
+
+
+class TestConflictAdoption(Base):
+    def _conflict(self, name="list.sync-conflict-20260101-120000-ABCDEFG.md"):
+        return self.dir / name
+
+    def test_syncthing_conflict_is_merged_not_lost(self):
+        self.run_cli("add", "on machine A")
+        self.run_cli("add", "shared item")
+        shared = self.by_text("shared item")["id"]
+        conflict = self._conflict()
+        conflict.write_text(
+            "# L\n\n## Open (2)\n\n"
+            "- [ ] `12341234` on machine B — _claude, 2026-01-01_ #b\n"
+            f"- [ ] `{shared}` shared item — _claude, 2026-01-01_\n"
+            "    ↳ B added this note\n", encoding="utf-8")
+        out = self.run_cli("merge")
+        self.assertIn("merged", out.stdout + out.stderr)
+        texts = {i["text"] for i in self.items()}
+        self.assertIn("on machine A", texts)
+        self.assertIn("on machine B", texts)
+        self.assertIn("B added this note", self.by_text("shared item")["details"])
+        self.assertFalse(conflict.exists(), "the conflict copy is renamed aside once merged")
+        self.assertTrue(Path(str(conflict) + ".merged").exists(), "and never deleted")
+
+    def test_done_on_one_machine_wins_over_open_on_the_other(self):
+        self.run_cli("add", "close me")
+        ident = self.by_text("close me")["id"]
+        self._conflict().write_text(
+            f"# L\n\n## Done (1)\n\n- [x] `{ident}` close me — _claude, 2026-01-01 → done 2026-01-02_\n",
+            encoding="utf-8")
+        self.run_cli("merge")
+        self.assertEqual(self.by_text("close me")["status"], "done")
+
+    def test_any_write_command_adopts_conflicts(self):
+        self._conflict().write_text(
+            "# L\n\n## Open (1)\n\n- [ ] `55555555` from the conflict — _c, 2026-01-01_\n",
+            encoding="utf-8")
+        self.run_cli("add", "trigger")
+        self.assertIn("from the conflict", {i["text"] for i in self.items()})
+
+    def test_read_only_command_warns_about_pending_conflicts(self):
+        self._conflict().write_text("# L\n\n## Open (0)\n\n_nothing open_\n", encoding="utf-8")
+        self.assertIn("sync-conflict", self.run_cli().stderr)
+
+    def test_dropbox_style_conflict_name(self):
+        (self.dir / "list (conflicted copy 2026-01-01).md").write_text(
+            "# L\n\n## Open (1)\n\n- [ ] `66666666` dropbox item — _c, 2026-01-01_\n",
+            encoding="utf-8")
+        self.run_cli("merge")
+        self.assertIn("dropbox item", {i["text"] for i in self.items()})
+
+    def test_merge_is_order_independent(self):
+        a = {"id": "x", "text": "short", "details": "a", "source": "one", "status": "open",
+             "priority": "low", "tags": ["p"], "count": 2, "created_at": "2026-01-02", "done_at": ""}
+        b = {"id": "x", "text": "a longer version", "details": "b", "source": "two", "status": "done",
+             "priority": "high", "tags": ["q"], "count": 1, "created_at": "2026-01-01",
+             "done_at": "2026-01-05"}
+        ab, ba = le.merge_item(a, b), le.merge_item(b, a)
+        for k in ("status", "priority", "count", "text", "created_at", "done_at"):
+            self.assertEqual(ab[k], ba[k], f"{k} must not depend on merge order")
+        self.assertEqual(sorted(ab["tags"]), sorted(ba["tags"]))
+        self.assertEqual(set(ab["details"].split("\n")), set(ba["details"].split("\n")))
+        self.assertEqual(ab["status"], "done")
+        self.assertEqual(ab["priority"], "high")
+        self.assertEqual(ab["count"], 2)
+        self.assertEqual(ab["created_at"], "2026-01-01")
+
+    def test_no_conflicts_is_a_quiet_noop(self):
+        self.run_cli("add", "x")
+        before = self.body()
+        self.assertIn("no sync-conflict", self.run_cli("merge").stdout)
+        self.assertEqual(self.body(), before)
+
+
+class TestTriage(Base):
+    def seed(self, n=30):
+        for i in range(n):
+            self.run_cli("add", f"item {i:02d}", "-p", "normal" if i % 2 else "low")
+
+    def test_default_listing_is_capped_but_says_so(self):
+        self.seed()
+        out = self.run_cli().stdout
+        self.assertIn(f"showing {le.DEFAULT_LIMIT} of 30", out)
+        self.assertIn("not shown", out)
+        self.assertIn("loose-ends -a", out)
+
+    def test_all_and_limit_flags(self):
+        self.seed()
+        self.assertIn("30 open item(s)", self.run_cli("-a").stdout)
+        self.assertIn("showing 5 of 30", self.run_cli("-n", "5").stdout)
+
+    def test_filters_are_never_capped(self):
+        self.seed()
+        out = self.run_cli("list", "-q", "item").stdout
+        self.assertIn("30 open item(s)", out)
+
+    def test_next_shows_one_item_with_its_notes(self):
+        self.run_cli("add", "low thing", "-p", "low")
+        self.run_cli("add", "the urgent one", "-p", "urgent", "-d", "pick up at step 3")
+        out = self.run_cli("next").stdout
+        self.assertIn("the urgent one", out)
+        self.assertIn("pick up at step 3", out)
+        self.assertNotIn("low thing", out)
+        self.assertIn("loose-ends done", out)
+
+    def test_stale_selects_old_items_oldest_first(self):
+        self.file.write_text(
+            "# L\n\n## Open (3)\n\n"
+            f"- [ ] `aaaaaaa1` new one — _c, {TODAY}_\n"
+            f"- [ ] `aaaaaaa2` old one — _c, {days_ago(20)}_\n"
+            f"- [ ] `aaaaaaa3` ancient one — _c, {days_ago(90)}_\n", encoding="utf-8")
+        out = self.run_cli("--stale").stdout
+        self.assertNotIn("new one", out)
+        self.assertLess(out.index("ancient one"), out.index("old one"))
+        self.assertNotIn("ancient one", self.run_cli("--stale", "365").stdout)
+
+    def test_query_searches_details_too(self):
+        self.run_cli("add", "opaque title", "-d", "the needle is in here")
+        self.assertIn("opaque title", self.run_cli("list", "-q", "needle").stdout)
+
+    def test_stats_reports_the_shape_of_the_list(self):
+        self.run_cli("add", "a", "-p", "urgent", "-t", "infra")
+        self.run_cli("add", "b")
+        self.run_cli("add", "b")
+        ident = self.by_text("a")["id"]
+        out = self.run_cli("stats").stdout
+        self.assertIn("2 open", out)
+        self.assertIn("urgent", out)
+        self.assertIn("#infra", out)
+        self.assertIn("filed more than once", out)
+        self.run_cli("done", ident)
+        self.assertIn("closed in 7d  1", self.run_cli("stats").stdout)
+
+    def test_json_is_machine_readable(self):
+        self.run_cli("add", "json me", "-t", "x")
+        doc = json.loads(self.run_cli("json").stdout)
+        self.assertEqual(doc["count"], 1)
+        self.assertEqual(doc["file"], str(self.file))
+        self.assertEqual(doc["items"][0]["tags"], ["x"])
+        self.assertIn("age_days", doc["items"][0])
+
+
+class TestArchive(Base):
+    def seed_done(self):
+        self.file.write_text(
+            "# L\n\n## Open (1)\n\n"
+            f"- [ ] `bbbbbbb1` still open — _c, {days_ago(90)}_\n"
+            f"\n## Done (2)\n\n"
+            f"- [x] `bbbbbbb2` old done — _c, {days_ago(90)} → done {days_ago(60)}_\n"
+            f"    ↳ a note worth keeping\n"
+            f"- [x] `bbbbbbb3` recent done — _c, {days_ago(3)} → done {days_ago(1)}_\n",
+            encoding="utf-8")
+
+    def archive_file(self):
+        return self.dir / "list Archive.md"
+
+    def test_archive_moves_only_old_done_items(self):
+        self.seed_done()
+        out = self.run_cli("archive", "--days", "30").stdout
+        self.assertIn("archived 1", out)
+        body, arch = self.body(), self.archive_file().read_text(encoding="utf-8")
+        self.assertNotIn("old done", body)
+        self.assertIn("recent done", body)
+        self.assertIn("still open", body)
+        self.assertIn("old done", arch)
+        self.assertIn("a note worth keeping", arch, "details must survive the move")
+
+    def test_archive_never_touches_open_items(self):
+        self.seed_done()
+        self.run_cli("archive", "--days", "0")
+        self.assertIn("still open", self.body())
+        self.assertNotIn("still open", self.archive_file().read_text(encoding="utf-8"))
+
+    def test_archive_is_repeatable_and_accumulates(self):
+        self.seed_done()
+        self.run_cli("archive", "--days", "30")
+        self.run_cli("archive", "--days", "0")
+        arch = self.archive_file().read_text(encoding="utf-8")
+        self.assertIn("old done", arch)
+        self.assertIn("recent done", arch)
+        self.assertEqual(arch.count("bbbbbbb2"), 1, "no duplicate on a second pass")
+
+    def test_dry_run_changes_nothing(self):
+        self.seed_done()
+        before = self.body()
+        out = self.run_cli("archive", "--days", "30", "--dry-run").stdout
+        self.assertIn("would archive", out)
+        self.assertEqual(self.body(), before)
+        self.assertFalse(self.archive_file().exists())
+
+    def test_archived_items_do_not_come_back(self):
+        self.seed_done()
+        self.run_cli("archive", "--days", "30")
+        self.run_cli("add", "new work")
+        self.assertNotIn("old done", self.body())
+
+    def test_nothing_to_archive_is_a_noop(self):
+        self.seed_done()
+        self.assertIn("nothing done before", self.run_cli("archive", "--days", "3650").stdout)
+
+
+class TestImport(Base):
+    def test_import_json_rows(self):
+        src = self.dir / "rows.json"
+        src.write_text(json.dumps([
+            {"id": "aaaa1111", "text": "imported one", "priority": "high", "tags": "a,b",
+             "created_at": "2026-01-01T10:00:00", "source": "tracker"},
+            {"text": "imported two", "status": "done", "tags": ["c"]},
+        ]), encoding="utf-8")
+        self.run_cli("import-json", str(src))
+        one = self.by_text("imported one")
+        self.assertEqual((one["priority"], one["tags"], one["created_at"]),
+                         ("high", ["a", "b"], "2026-01-01"))
+        self.assertEqual(self.by_text("imported two")["status"], "done")
+
+    def test_import_is_idempotent_by_id(self):
+        src = self.dir / "rows.json"
+        src.write_text(json.dumps({"items": [{"id": "aaaa1111", "text": "once"}]}), encoding="utf-8")
+        self.run_cli("import-json", str(src))
+        self.run_cli("import-json", str(src))
+        self.assertEqual(len([i for i in self.items() if i["text"] == "once"]), 1)
+
+
+class TestConfig(Base):
+    def test_config_file_sets_the_path(self):
+        cfg = self.dir / "cfg" / "loose-ends"
+        cfg.mkdir(parents=True)
+        target = self.dir / "from-config.md"
+        (cfg / "config").write_text(f'file = {target}\n# a comment\n', encoding="utf-8")
+        e = self.env()
+        del e["LOOSE_ENDS_FILE"]
+        p = subprocess.run([sys.executable, str(SCRIPT), "path"], env=e,
+                           capture_output=True, text=True)
+        self.assertEqual(p.stdout.strip(), str(target))
+
+    def test_env_beats_config(self):
+        cfg = self.dir / "cfg" / "loose-ends"
+        cfg.mkdir(parents=True)
+        (cfg / "config").write_text("file = /nope/never.md\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("path").stdout.strip(), str(self.file))
+
+    def test_archive_path_override(self):
+        e = self.env()
+        e["LOOSE_ENDS_ARCHIVE"] = str(self.dir / "custom-archive.md")
+        self.file.write_text(
+            f"# L\n\n## Done (1)\n\n- [x] `cccc1111` old — _c, {days_ago(90)} → done {days_ago(60)}_\n",
+            encoding="utf-8")
+        subprocess.run([sys.executable, str(SCRIPT), "archive", "--days", "30"],
+                       env=e, capture_output=True, text=True, check=True)
+        self.assertTrue((self.dir / "custom-archive.md").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

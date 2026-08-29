@@ -6,40 +6,53 @@ is the point: an agent appends to it over SSH, you edit it by hand in Obsidian
 or vim, a sync tool carries it between machines, and neither side needs to know
 the other exists.
 
-  loose-ends                          # open items, highest priority first
-  loose-ends list [--done] [--source S] [-q text] [--tag t] [--details]
+  loose-ends                          # what is open, most urgent first
+  loose-ends next                     # the single next thing, with its notes
   loose-ends add "text" [-d details] [-p urgent|high|normal|low|someday]
                         [-t tag ...] [--source claude]
   loose-ends done ID [ID ...]         # ids may be any unique prefix
-  loose-ends reopen ID [ID ...]
-  loose-ends rm ID [ID ...]
+  loose-ends reopen|rm ID [ID ...]
   loose-ends prio ID [ID ...] TIER
   loose-ends set ID [-t "new text"] [-d "details"] [--append] [--tag t ...]
-  loose-ends json [--done]            # for scripts and agents
+  loose-ends list [--done] [--all] [-n N] [--source S] [-q text] [--tag t]
+                  [--details] [--stale [DAYS]]
+  loose-ends stats                    # where the list actually stands
+  loose-ends archive [--days 30]      # retire old done items to a second file
+  loose-ends merge                    # adopt sync-conflict copies, lose nothing
+  loose-ends json [--done] [--all]    # for scripts and agents
   loose-ends import-json FILE         # merge rows from another tracker
+  loose-ends path | --version
 
 The file stays hand-editable. Write a bare `- [ ] something` line under
 "## Open" in any editor and the next command adopts it and assigns it an id.
 
-Set LOOSE_ENDS_FILE to put the list wherever your notes live.
+Where the list lives, in order: $LOOSE_ENDS_FILE, then `file =` in
+~/.config/loose-ends/config, then ~/loose-ends.md.
+
 Standard library only.
 """
 import argparse
 import datetime as dt
 import fcntl
+import glob
 import hashlib
 import json
 import os
 import re
 import sys
 
-FILE = os.environ.get("LOOSE_ENDS_FILE") or os.path.expanduser(
-    "~/loose-ends.md")
-LOCK = os.path.expanduser("~/.cache/loose-ends.lock")   # per-machine; never inside the synced folder
+__version__ = "1.0.0"
+
 TIERS = ["urgent", "high", "normal", "low", "someday"]
 RANK = {t: n for n, t in enumerate(TIERS)}
 TIER_LABEL = {"urgent": "URGENT — this week / blocking", "high": "HIGH", "normal": "NORMAL",
-              "low": "LOW — parked, cheap, or blocked on something else", "someday": "SOMEDAY — ideas"}
+              "low": "LOW — parked, cheap, or blocked on something else",
+              "someday": "SOMEDAY — ideas"}
+TIER_COLOR = {"urgent": "1;31", "high": "1;33", "normal": "0", "low": "2", "someday": "2;34"}
+
+# How many open items a bare `loose-ends` prints before it starts summarising.
+# A list you cannot read in one screen is a list you stop reading.
+DEFAULT_LIMIT = 20
 
 HEADER = """---
 name: loose-ends
@@ -54,20 +67,33 @@ before ending a turn with anything half-done; you ask "what is unfinished" and
 get this back.
 
 Priority tiers `[urgent]` > `[high]` > normal > `[low]` > `[someday]` (sorted
-that way), `\u00d7N` = filed N times, `\u21b3` = details.
+that way), `×N` = filed N times, `↳` = details.
 `loose-ends prio ID tier` re-ranks.
+
+"""
+
+ARCHIVE_HEADER = """---
+name: loose-ends-archive
+description: "Retired loose ends. Written by `loose-ends archive`; nothing here is active."
+tags:
+  - loose-ends
+---
+# Loose ends — archive
+
+Done items retired from the live list so it stays short enough to read.
+Nothing here is open. `loose-ends archive --days N` moves more in.
 
 """
 
 _ITEM = re.compile(
     r"^- \[(?P<x>[ xX])\] (?:`(?P<id>[0-9a-f]{6,12})` )?"
-    r"(?:\*\*\[(?P<prio>urgent|high|low|someday)\]\*\* )?"
+    r"(?:\*\*\[(?P<prio>urgent|high|normal|low|someday)\]\*\* )?"
     r"(?P<text>.*?)"
     r"(?: — _(?P<source>[^,]+?), (?P<created>\d{4}-\d{2}-\d{2})"
     r"(?: → done (?P<done>\d{4}-\d{2}-\d{2}))?_)?"
     r"(?P<tags>(?: #[\w.,/-]+)*)"
     r"(?: ×(?P<count>\d+))?\s*$")
-_DETAIL = re.compile(r"^\s{2,}↳ ?(?P<d>.*)$")
+_DETAIL = re.compile(r"^\s{2,}(?:↳ ?)?(?P<d>.*)$")
 
 
 def _today():
@@ -85,28 +111,95 @@ def _norm(text):
     return re.sub(r"\s+", " ", (text or "").strip().lower())
 
 
-# ------------------------------------------------------------------ file i/o
-def load():
-    """-> (items, preamble). Items keep file order; preamble = everything
-    above the first '## ' heading (frontmatter + intro), kept verbatim."""
+def _days_since(iso):
     try:
-        body = open(FILE, encoding="utf-8").read()
+        return (dt.date.today() - dt.date.fromisoformat(iso[:10])).days
+    except (ValueError, TypeError):
+        return 0
+
+
+def _age(iso):
+    d = _days_since(iso)
+    return "today" if d <= 0 else f"{d}d"
+
+
+def _color(s, spec):
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR") or spec == "0":
+        return s
+    return f"\033[{spec}m{s}\033[0m"
+
+
+# --------------------------------------------------------------- where it lives
+def _config():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    out = {}
+    try:
+        with open(os.path.join(base, "loose-ends", "config"), encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.strip()
+                if ln and not ln.startswith("#") and "=" in ln:
+                    k, v = ln.split("=", 1)
+                    out[k.strip()] = os.path.expanduser(v.strip().strip("\"'"))
     except OSError:
-        return [], HEADER
-    lines = body.splitlines()
-    pre, items, cur, section = [], [], None, None
-    seen_heading = False
-    for ln in lines:
+        pass
+    return out
+
+
+def store_path(override=None):
+    return (override or os.environ.get("LOOSE_ENDS_FILE") or _config().get("file")
+            or os.path.expanduser("~/loose-ends.md"))
+
+
+def archive_path(main):
+    env = os.environ.get("LOOSE_ENDS_ARCHIVE") or _config().get("archive")
+    if env:
+        return env
+    stem, ext = os.path.splitext(main)
+    return f"{stem} Archive{ext or '.md'}"
+
+
+def conflict_copies(main):
+    """Files a sync tool left behind when two machines wrote at once."""
+    stem, ext = os.path.splitext(main)
+    pats = [f"{glob.escape(stem)}.sync-conflict-*{ext}",      # Syncthing
+            f"{glob.escape(stem)} (conflicted copy*{ext}",     # Dropbox
+            f"{glob.escape(stem)} (*conflicted copy*{ext}"]    # Dropbox, other locales
+    seen = []
+    for p in pats:
+        for hit in sorted(glob.glob(p)):
+            if hit != main and hit not in seen:
+                seen.append(hit)
+    return seen
+
+
+# ------------------------------------------------------------------ parse/write
+def parse(body):
+    """-> (items, preamble, extra).
+
+    preamble = everything above the first '## ' heading, kept verbatim.
+    extra    = whole sections that are neither Open nor Done, kept verbatim so
+               notes a human added to the file are never eaten by the tool.
+    """
+    pre, items, extra, cur = [], [], [], None
+    section, seen = None, False
+    for ln in body.splitlines():
         if ln.startswith("## "):
-            seen_heading = True
-            section = ln[3:].strip().lower()
-            cur = None
+            name = ln[3:].strip().lower()
+            seen, cur = True, None
+            if name.startswith(("open", "done", "archive")):
+                section = "done" if name.startswith(("done", "archive")) else "open"
+            else:
+                section = None
+                extra.append(ln)
             continue
-        if not seen_heading:
+        if not seen:
             pre.append(ln)
             continue
+        if section is None:
+            extra.append(ln)
+            continue
         m = _ITEM.match(ln)
-        if m:
+        if m and (m["id"] or m["text"].strip()):
             cur = {
                 "id": m["id"] or _new_id(m["text"], stable=True),
                 "text": m["text"].strip(),
@@ -124,22 +217,23 @@ def load():
             items.append(cur)
             continue
         d = _DETAIL.match(ln)
-        if d and cur is not None:
-            cur["details"] = (cur["details"] + "\n" + d["d"]).strip()
+        if d and cur is not None and d["d"].strip():
+            cur["details"] = (cur["details"] + "\n" + d["d"].strip()).strip()
             continue
-        box = re.match(r"^- \[([ xX])\] (.*)$", ln)
-        if box:
-            # a hand-written or oddly formatted line: adopt it rather than lose it
-            cur = {"id": _new_id(box.group(2), stable=True), "text": box.group(2).strip(), "details": "",
-                   "source": "user", "status": "done" if (box.group(1) != " " or section == "done") else "open",
-                   "priority": "normal", "tags": [], "count": 1,
-                   "created_at": _today(), "done_at": _today() if section == "done" else ""}
-            items.append(cur)
-            continue
-        if ln.strip() and cur is not None:
-            cur["details"] = (cur["details"] + "\n" + ln.strip()).strip()
+        if ln.strip():
+            # stray prose inside Open/Done. Preserve it verbatim instead of
+            # silently folding it into whichever item happened to precede it.
+            extra.append(ln)
     preamble = "\n".join(pre).rstrip("\n") + "\n\n" if pre else HEADER
-    return items, preamble
+    return items, preamble, extra
+
+
+def read(path, default_header=HEADER):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return parse(f.read())
+    except OSError:
+        return [], default_header, []
 
 
 def _fmt(it):
@@ -158,26 +252,113 @@ def _fmt(it):
     return "\n".join(out)
 
 
-def save(items, preamble):
-    opn = sorted([i for i in items if i["status"] == "open"],
-                 key=lambda i: (RANK.get(i["priority"], 2), i["created_at"], i["id"]))
+def _sort_open(items):
+    return sorted(items, key=lambda i: (RANK.get(i["priority"], 2), i["created_at"], i["id"]))
+
+
+def write(path, items, preamble, extra=()):
+    opn = _sort_open([i for i in items if i["status"] == "open"])
     done = sorted([i for i in items if i["status"] == "done"],
                   key=lambda i: (i["done_at"], i["created_at"]), reverse=True)
     parts = [preamble.rstrip("\n"), "", f"## Open ({len(opn)})", ""]
     parts += [_fmt(i) for i in opn] or ["_nothing open_"]
     parts += ["", f"## Done ({len(done)})", ""]
     parts += [_fmt(i) for i in done] or ["_nothing yet_"]
-    tmp = FILE + ".tmp"
-    os.makedirs(os.path.dirname(FILE), exist_ok=True)
+    tail = [l for l in extra if l.strip()]
+    if tail:
+        if not tail[0].startswith("## "):
+            parts += ["", "## Notes"]
+        parts += [""] + list(extra)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
     with open(tmp, "w", encoding="utf-8") as f:
-        f.write("\n".join(parts) + "\n")
-    os.replace(tmp, FILE)
+        f.write("\n".join(parts).rstrip("\n") + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
+# ----------------------------------------------------------------------- merge
+def merge_item(a, b):
+    """Combine two versions of one id. Deterministic and order-independent, so
+    two machines that both merge the same pair end up byte-identical."""
+    out = dict(a)
+    if "done" in (a["status"], b["status"]):
+        out["status"] = "done"
+        out["done_at"] = max(a.get("done_at") or "", b.get("done_at") or "") or _today()
+    out["priority"] = min(a["priority"], b["priority"],
+                          key=lambda p: RANK.get(p, 2))
+    out["count"] = max(a.get("count", 1), b.get("count", 1))
+    out["tags"] = list(a["tags"]) + [t for t in b["tags"] if t not in a["tags"]]
+    # keep a's notes verbatim — including any lines it repeats on purpose — and
+    # append only what b actually adds. Deduplicating a against itself would
+    # silently edit an item nobody asked to touch.
+    mine = (a.get("details") or "").splitlines()
+    out["details"] = "\n".join(mine + [l for l in (b.get("details") or "").splitlines()
+                                       if l.strip() and l not in mine])
+    # longest text wins: an edit that adds context beats one that truncated it
+    out["text"] = max(a["text"], b["text"], key=lambda t: (len(t), t))
+    out["created_at"] = min(a["created_at"], b["created_at"])
+    out["source"] = a.get("source") or b.get("source") or "user"
+    return out
+
+
+def merge_lists(mine, theirs, removed=(), authoritative=()):
+    """mine wins for ids this command deliberately touched; everything else is
+    merged field by field. Ids in `removed` stay gone."""
+    removed, authoritative = set(removed), set(authoritative)
+    out, index = [], {}
+    for it in mine:
+        if it["id"] in removed:
+            continue
+        index[it["id"]] = it
+        out.append(it)
+    for it in theirs:
+        if it["id"] in removed:
+            continue
+        have = index.get(it["id"])
+        if have is None:
+            index[it["id"]] = it
+            out.append(it)
+        elif it["id"] not in authoritative and have != it:
+            merged = merge_item(have, it)
+            out[out.index(have)] = merged
+            index[it["id"]] = merged
+    return out
+
+
+def adopt_conflicts(path, items):
+    """Fold any sync-conflict copies back in, then rename them aside.
+
+    A lock cannot help here: the two writers were never on the same machine.
+    Recovering afterwards is the only thing that actually works."""
+    notes = []
+    for c in conflict_copies(path):
+        theirs, _, _ = read(c)
+        before = {i["id"] for i in items}
+        items = merge_lists(items, theirs)
+        gained = len([i for i in items if i["id"] not in before])
+        os.replace(c, c + ".merged")
+        notes.append(f"merged {os.path.basename(c)} (+{gained} item(s)) -> {os.path.basename(c)}.merged")
+    return items, notes
+
+
+# ------------------------------------------------------------------------ lock
 class locked:
+    """Serialises writers on ONE machine. The lockfile deliberately lives
+    outside the synced folder — a lock inside it would be replicated to
+    machines it does not apply to."""
+
+    def __init__(self, path):
+        self.lock = os.path.join(
+            os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+            "loose-ends." + hashlib.sha1(os.path.abspath(path).encode()).hexdigest()[:8] + ".lock")
+
     def __enter__(self):
-        os.makedirs(os.path.dirname(LOCK), exist_ok=True)
-        self.f = open(LOCK, "w")
+        os.makedirs(os.path.dirname(self.lock), exist_ok=True)
+        self.f = open(self.lock, "w")
         fcntl.flock(self.f, fcntl.LOCK_EX)
         return self
 
@@ -186,15 +367,45 @@ class locked:
         self.f.close()
 
 
-# ------------------------------------------------------------------ commands
-def _find(items, ident):
-    hits = [i for i in items if i["id"] == ident or i["id"].startswith(ident)]
-    if len(hits) != 1:
-        sys.exit(f"{'no' if not hits else 'ambiguous'} loose end matching {ident!r}")
-    return hits[0]
+class Store:
+    """Read-modify-write against the file, reconciling whatever else touched
+    it in the meantime (a sync daemon, another machine, a hand edit)."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __enter__(self):
+        self._lock = locked(self.path).__enter__()
+        self.items, self.preamble, self.extra = read(self.path)
+        self.items, self.notes = adopt_conflicts(self.path, self.items)
+        self.removed, self.authoritative = set(), set()
+        return self
+
+    def __exit__(self, exc_type, *a):
+        try:
+            if exc_type is None:
+                disk, _, extra = read(self.path)
+                items = merge_lists(self.items, disk, self.removed, self.authoritative)
+                for ln in extra:                       # keep notes added meanwhile
+                    if ln not in self.extra:
+                        self.extra.append(ln)
+                write(self.path, items, self.preamble, self.extra)
+                for n in self.notes:
+                    print(n, file=sys.stderr)
+        finally:
+            self._lock.__exit__()
+
+    def find(self, ident):
+        hits = [i for i in self.items if i["id"] == ident]
+        if not hits:
+            hits = [i for i in self.items if i["id"].startswith(ident)]
+        if len(hits) != 1:
+            sys.exit(f"{'no' if not hits else 'ambiguous'} loose end matching {ident!r}")
+        return hits[0]
 
 
-def _select(items, status, source=None, query=None, tag=None):
+# -------------------------------------------------------------------- selection
+def select(items, status="open", source=None, query=None, tag=None, stale=None):
     out = [i for i in items if i["status"] == status]
     if source:
         out = [i for i in out if i["source"] == source]
@@ -203,109 +414,230 @@ def _select(items, status, source=None, query=None, tag=None):
         out = [i for i in out if q in i["text"].lower() or q in (i["details"] or "").lower()]
     if tag:
         out = [i for i in out if tag in i["tags"]]
+    if stale is not None:
+        out = [i for i in out if _days_since(i["created_at"]) >= stale]
     if status == "open":
-        out.sort(key=lambda i: (RANK.get(i["priority"], 2), i["created_at"], i["id"]))
+        out = _sort_open(out)
+        if stale is not None:
+            out.sort(key=lambda i: i["created_at"])
     else:
         out.sort(key=lambda i: (i["done_at"], i["created_at"]), reverse=True)
     return out
 
 
-def cmd_add(a):
-    with locked():
-        items, pre = load()
-        for it in items:
+def _line(it):
+    cnt = f" ×{it['count']}" if it.get("count", 1) > 1 else ""
+    tags = "".join(f" #{t}" for t in it["tags"])
+    age = _age(it["done_at"] if it["status"] == "done" else it["created_at"])
+    head = _color(f"[{it['priority'][0]}] {it['id']}", TIER_COLOR.get(it["priority"], "0"))
+    return f"{head}  {age:>5}  {it['text']}  ({it['source']}, {it['created_at']}{cnt}){tags}"
+
+
+# ------------------------------------------------------------------- commands
+def cmd_list(a, path):
+    items, _, _ = read(path)
+    status = "done" if getattr(a, "done", False) else "open"
+    stale = getattr(a, "stale", None)
+    sel = select(items, status, a.source, a.query, a.tag, stale)
+    filtered = any([a.source, a.query, a.tag, stale is not None, status == "done"])
+    limit = a.limit or (None if (a.all or filtered) else DEFAULT_LIMIT)
+    shown, last = sel[:limit] if limit else sel, None
+    for it in shown:
+        if status == "open" and stale is None and it["priority"] != last:
+            last = it["priority"]
+            print(f"\n{_color('## ' + TIER_LABEL.get(last, last), TIER_COLOR.get(last, '0'))}")
+        print(_line(it))
+        if a.details and it.get("details"):
+            print("      " + it["details"].replace("\n", "\n      "))
+    print()
+    if limit and len(sel) > limit:
+        rest = {}
+        for it in sel[limit:]:
+            rest[it["priority"]] = rest.get(it["priority"], 0) + 1
+        tail = ", ".join(f"{n} {t}" for t, n in sorted(rest.items(), key=lambda kv: RANK.get(kv[0], 2)))
+        print(f"-- showing {len(shown)} of {len(sel)} open ({tail} not shown)  ·  `loose-ends -a` for all")
+    else:
+        print(f"-- {len(sel)} {status} item(s)")
+    print(f"   {path}")
+    pending = conflict_copies(path)
+    if pending:
+        print(f"!! {len(pending)} sync-conflict copy(s) waiting — run `loose-ends merge`", file=sys.stderr)
+
+
+def cmd_next(a, path):
+    items, _, _ = read(path)
+    sel = select(items, "open", a.source, a.query, a.tag)
+    if not sel:
+        print("nothing open.")
+        return
+    it = sel[0]
+    print(_color(f"[{it['priority']}] {it['id']}", TIER_COLOR.get(it["priority"], "0")))
+    print(it["text"])
+    for dl in (it.get("details") or "").splitlines():
+        print(f"  ↳ {dl}")
+    tags = " ".join(f"#{t}" for t in it["tags"])
+    print(f"\nfiled by {it['source']} {_age(it['created_at'])} ago"
+          + (f" ×{it['count']}" if it.get("count", 1) > 1 else "") + (f"  {tags}" if tags else ""))
+    print(f"done:  loose-ends done {it['id']}")
+    if len(sel) > 1:
+        print(f"-- {len(sel) - 1} other open item(s)")
+
+
+def cmd_add(a, path):
+    details = a.details
+    if details == "-":
+        details = sys.stdin.read().strip()
+    with Store(path) as s:
+        for it in s.items:
             if it["status"] == "open" and _norm(it["text"]) == _norm(a.text):
                 it["count"] = it.get("count", 1) + 1
-                if a.details and a.details not in (it["details"] or ""):
-                    it["details"] = (it["details"] + "\n" + a.details).strip()
+                if details and details not in (it["details"] or ""):
+                    it["details"] = (it["details"] + "\n" + details).strip()
                 for t in a.tag:
                     if t not in it["tags"]:
                         it["tags"].append(t)
                 if RANK.get(a.priority, 2) < RANK.get(it["priority"], 2):
                     it["priority"] = a.priority
-                save(items, pre)
-                print(f"bumped {it['id']}: {it['text']}")
+                s.authoritative.add(it["id"])
+                print(f"bumped {it['id']} (×{it['count']}): {it['text']}")
                 return
-        it = {"id": _new_id(a.text), "text": a.text.strip(), "details": a.details or "",
-              "source": a.source, "status": "open", "priority": a.priority,
-              "tags": list(dict.fromkeys(a.tag)), "count": 1,
+        it = {"id": _new_id(a.text), "text": a.text.strip().replace("\n", " "),
+              "details": details or "", "source": a.source, "status": "open",
+              "priority": a.priority, "tags": list(dict.fromkeys(a.tag)), "count": 1,
               "created_at": _today(), "done_at": ""}
-        items.append(it)
-        save(items, pre)
+        s.items.append(it)
+        s.authoritative.add(it["id"])
         print(f"added {it['id']}: {it['text']}")
 
 
-def cmd_mark(a):
-    with locked():
-        items, pre = load()
+def cmd_mark(a, path):
+    with Store(path) as s:
         for ident in a.ids:
-            it = _find(items, ident)
+            it = s.find(ident)
             if a.cmd == "done":
                 it["status"], it["done_at"] = "done", _today()
             elif a.cmd == "reopen":
                 it["status"], it["done_at"] = "open", ""
             else:
-                items.remove(it)
+                s.items.remove(it)
+                s.removed.add(it["id"])
                 print(f"removed {it['id']}: {it['text']}")
                 continue
+            s.authoritative.add(it["id"])
             print(f"{a.cmd}: {it['id']} {it['text']}")
-        save(items, pre)
 
 
-def cmd_prio(a):
-    with locked():
-        items, pre = load()
+def cmd_prio(a, path):
+    with Store(path) as s:
         for ident in a.ids:
-            it = _find(items, ident)
+            it = s.find(ident)
             it["priority"] = a.tier
+            s.authoritative.add(it["id"])
             print(f"{a.tier}: {it['id']} {it['text'][:90]}")
-        save(items, pre)
 
 
-def cmd_set(a):
-    with locked():
-        items, pre = load()
-        it = _find(items, a.id)
+def cmd_set(a, path):
+    with Store(path) as s:
+        it = s.find(a.id)
         if a.text:
             it["text"] = a.text.strip().replace("\n", " ")
         if a.details is not None:
-            it["details"] = (it["details"] + "\n" + a.details).strip() if a.append else a.details.strip()
+            d = sys.stdin.read().strip() if a.details == "-" else a.details
+            it["details"] = (it["details"] + "\n" + d).strip() if a.append else d.strip()
         for t in a.tag:
             if t not in it["tags"]:
                 it["tags"].append(t)
-        save(items, pre)
+        s.authoritative.add(it["id"])
         print(f"set: {it['id']} {it['text'][:90]}")
 
 
-def cmd_list(a):
-    items, _ = load()
-    status = "done" if getattr(a, "done", False) else "open"
-    sel = _select(items, status, getattr(a, "source", None),
-                  getattr(a, "query", None), getattr(a, "tag", None))
-    last = None
-    for it in sel:
-        if status == "open" and it["priority"] != last:
-            last = it["priority"]
-            print(f"\n## {TIER_LABEL.get(last, last)}")
-        cnt = f" x{it['count']}" if it.get("count", 1) > 1 else ""
-        tags = "".join(f" #{t}" for t in it["tags"])
-        print(f"[{it['priority'][0]}] {it['id']}  {it['text']}  ({it['source']}, {it['created_at']}{cnt}){tags}")
-        if getattr(a, "details", False) and it.get("details"):
-            print("      " + it["details"].replace("\n", "\n      ")[:600])
-    print(f"-- {len(sel)} {status} item(s)  ({FILE})")
+def cmd_stats(a, path):
+    items, _, _ = read(path)
+    opn = [i for i in items if i["status"] == "open"]
+    done = [i for i in items if i["status"] == "done"]
+    print(f"{len(opn)} open, {len(done)} done   {path}")
+    print()
+    for t in TIERS:
+        n = sum(1 for i in opn if i["priority"] == t)
+        if n:
+            bar = "█" * min(n, 40)
+            print(f"  {_color(t.rjust(8), TIER_COLOR.get(t, '0'))}  {n:>4}  {bar}")
+    ages = sorted((_days_since(i["created_at"]) for i in opn), reverse=True)
+    if ages:
+        print(f"\n  oldest open   {ages[0]}d")
+        print(f"  median age    {ages[len(ages) // 2]}d")
+        print(f"  older than 14d  {sum(1 for d in ages if d >= 14)}")
+    rec = sum(1 for i in done if _days_since(i["done_at"]) <= 7)
+    print(f"  closed in 7d  {rec}")
+    refiled = [i for i in opn if i.get("count", 1) > 1]
+    if refiled:
+        print(f"\n  filed more than once ({len(refiled)}) — the list is telling you something:")
+        for i in sorted(refiled, key=lambda i: -i["count"])[:5]:
+            print(f"    ×{i['count']}  {i['id']}  {i['text'][:70]}")
+    tags = {}
+    for i in opn:
+        for t in i["tags"]:
+            tags[t] = tags.get(t, 0) + 1
+    if tags:
+        top = sorted(tags.items(), key=lambda kv: -kv[1])[:8]
+        print("\n  tags  " + "  ".join(f"#{t}({n})" for t, n in top))
+    src = {}
+    for i in opn:
+        src[i["source"]] = src.get(i["source"], 0) + 1
+    print("  from  " + "  ".join(f"{k}({v})" for k, v in sorted(src.items(), key=lambda kv: -kv[1])))
 
 
-def cmd_json(a):
-    items, _ = load()
-    sel = _select(items, "done" if a.done else "open", a.source)
-    print(json.dumps({"count": len(sel), "items": sel}, indent=1, ensure_ascii=False))
+def cmd_archive(a, path):
+    arch = archive_path(path)
+    cutoff = (dt.date.today() - dt.timedelta(days=a.days)).isoformat()
+    items, _, _ = read(path)
+    move = [i for i in items if i["status"] == "done" and (i["done_at"] or _today()) < cutoff]
+    if not move:
+        print(f"nothing done before {cutoff} — archive unchanged ({arch})")
+        return
+    if a.dry_run:
+        for i in move:
+            print(f"would archive  {i['id']}  {i['done_at']}  {i['text'][:70]}")
+        print(f"-- {len(move)} item(s) would move to {arch}")
+        return
+    with Store(path) as s:
+        move = [i for i in s.items if i["status"] == "done" and (i["done_at"] or _today()) < cutoff]
+        ids = {i["id"] for i in move}
+        old, pre, extra = read(arch, ARCHIVE_HEADER)
+        write(arch, merge_lists(old, move), pre, extra)
+        s.items = [i for i in s.items if i["id"] not in ids]
+        s.removed |= ids
+        print(f"archived {len(move)} item(s) -> {arch}")
 
 
-def cmd_import(a):
-    rows = json.load(open(a.file, encoding="utf-8"))
-    with locked():
-        items, pre = load()
-        have = {i["id"] for i in items}
+def cmd_merge(a, path):
+    pending = conflict_copies(path)
+    if not pending:
+        print("no sync-conflict copies alongside the list.")
+        return
+    with Store(path):
+        pass          # entering the store adopts and reports them
+    print(f"merged {len(pending)} conflict copy(s).")
+
+
+def cmd_json(a, path):
+    items, _, _ = read(path)
+    if a.all:
+        sel = select(items, "open", a.source) + select(items, "done", a.source)
+    else:
+        sel = select(items, "done" if a.done else "open", a.source)
+    for i in sel:
+        i["age_days"] = _days_since(i["created_at"])
+    print(json.dumps({"file": path, "count": len(sel), "items": sel}, indent=1, ensure_ascii=False))
+
+
+def cmd_import(a, path):
+    with open(a.src, encoding="utf-8") as f:
+        rows = json.load(f)
+    if isinstance(rows, dict):
+        rows = rows.get("items", [])
+    with Store(path) as s:
+        have = {i["id"] for i in s.items}
         n = 0
         for r in rows:
             if r.get("id") in have:
@@ -317,55 +649,102 @@ def cmd_import(a):
                 except ValueError:
                     tags = [t for t in tags.split(",") if t]
             tags = [x for t in tags for x in str(t).split(",") if x]
-            items.append({
-                "id": r.get("id") or _new_id(r.get("text", "")),
-                "text": (r.get("text") or "").strip().replace("\n", " "),
-                "details": (r.get("details") or "").strip(),
-                "source": r.get("source") or "user",
-                "status": "done" if r.get("status") == "done" else "open",
-                "priority": r.get("priority") or "normal",
-                "tags": [str(t) for t in tags],
-                "count": int(r.get("count") or 1),
-                "created_at": str(r.get("created_at") or _today())[:10],
-                "done_at": str(r.get("done_at") or "")[:10],
-            })
+            it = {"id": r.get("id") or _new_id(r.get("text", "")),
+                  "text": (r.get("text") or "").strip().replace("\n", " "),
+                  "details": (r.get("details") or "").strip(),
+                  "source": r.get("source") or "user",
+                  "status": "done" if r.get("status") == "done" else "open",
+                  "priority": r.get("priority") if r.get("priority") in TIERS else "normal",
+                  "tags": [str(t) for t in tags], "count": int(r.get("count") or 1),
+                  "created_at": str(r.get("created_at") or _today())[:10],
+                  "done_at": str(r.get("done_at") or "")[:10]}
+            s.items.append(it)
+            s.authoritative.add(it["id"])
             n += 1
-        save(items, pre)
-    print(f"imported {n} row(s) -> {FILE}")
+    print(f"imported {n} row(s) -> {path}")
 
 
-def main():
+# ----------------------------------------------------------------------- main
+def build_parser():
     ap = argparse.ArgumentParser(prog="loose-ends", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-f", "--file", help="the list to operate on (default $LOOSE_ENDS_FILE)")
+    ap.add_argument("-V", "--version", action="version", version=f"loose-ends {__version__}")
+    ap.add_argument("-a", "--all", action="store_true", help="no cap on the default listing")
+    ap.add_argument("-n", "--limit", type=int, help="show at most N items")
+    ap.add_argument("--details", action="store_true", help="include the ↳ notes")
+    ap.add_argument("-q", "--query"), ap.add_argument("--tag"), ap.add_argument("--source")
+    ap.add_argument("--done", action="store_true")
+    ap.add_argument("--stale", nargs="?", type=int, const=14, metavar="DAYS",
+                    help="only items open at least DAYS (default 14), oldest first")
     sub = ap.add_subparsers(dest="cmd")
-    p = sub.add_parser("list"); p.add_argument("--done", action="store_true"); p.add_argument("--source")
-    p.add_argument("-q", "--query"); p.add_argument("--tag"); p.add_argument("--details", action="store_true")
-    p = sub.add_parser("json"); p.add_argument("--done", action="store_true"); p.add_argument("--source")
-    p = sub.add_parser("add"); p.add_argument("text"); p.add_argument("-d", "--details")
-    p.add_argument("-p", "--priority", default="normal", choices=TIERS)
-    p.add_argument("-t", "--tag", action="append", default=[]); p.add_argument("--source", default="claude")
-    for c in ("done", "reopen", "rm"):
-        sub.add_parser(c).add_argument("ids", nargs="+")
-    sub.add_parser("import-json").add_argument("file")
-    p = sub.add_parser("prio"); p.add_argument("ids", nargs="+"); p.add_argument("tier", choices=TIERS)
-    p = sub.add_parser("set"); p.add_argument("id"); p.add_argument("-t", "--text"); p.add_argument("-d", "--details")
-    p.add_argument("--append", action="store_true"); p.add_argument("--tag", action="append", default=[])
-    a = ap.parse_args()
 
-    if a.cmd in (None, "list"):
-        cmd_list(a)
-    elif a.cmd == "json":
-        cmd_json(a)
-    elif a.cmd == "add":
-        cmd_add(a)
-    elif a.cmd in ("done", "reopen", "rm"):
-        cmd_mark(a)
-    elif a.cmd == "import-json":
-        cmd_import(a)
-    elif a.cmd == "prio":
-        cmd_prio(a)
-    elif a.cmd == "set":
-        cmd_set(a)
+    def listish(p):
+        p.add_argument("--done", action="store_true"); p.add_argument("--source")
+        p.add_argument("-q", "--query"); p.add_argument("--tag")
+        p.add_argument("--details", action="store_true"); p.add_argument("-a", "--all", action="store_true")
+        p.add_argument("-n", "--limit", type=int)
+        p.add_argument("--stale", nargs="?", type=int, const=14, metavar="DAYS")
+        return p
+
+    listish(sub.add_parser("list", help="filter and search the list"))
+    p = sub.add_parser("next", help="the single next thing to do")
+    p.add_argument("--source"); p.add_argument("-q", "--query"); p.add_argument("--tag")
+    p = sub.add_parser("add", help="file a loose end")
+    p.add_argument("text"); p.add_argument("-d", "--details", help="'-' reads stdin")
+    p.add_argument("-p", "--priority", default="normal", choices=TIERS)
+    p.add_argument("-t", "--tag", action="append", default=[])
+    p.add_argument("--source", default="claude")
+    for c in ("done", "reopen", "rm"):
+        sub.add_parser(c, help=f"{c} one or more items").add_argument("ids", nargs="+")
+    p = sub.add_parser("prio", help="re-rank items")
+    p.add_argument("ids", nargs="+"); p.add_argument("tier", choices=TIERS)
+    p = sub.add_parser("set", help="edit text, details or tags")
+    p.add_argument("id"); p.add_argument("-t", "--text"); p.add_argument("-d", "--details")
+    p.add_argument("--append", action="store_true"); p.add_argument("--tag", action="append", default=[])
+    sub.add_parser("stats", help="where the list actually stands")
+    p = sub.add_parser("archive", help="retire old done items to a second file")
+    p.add_argument("--days", type=int, default=30); p.add_argument("--dry-run", action="store_true")
+    sub.add_parser("merge", help="adopt sync-conflict copies")
+    p = sub.add_parser("json", help="machine-readable output")
+    p.add_argument("--done", action="store_true"); p.add_argument("--source")
+    p.add_argument("-a", "--all", action="store_true")
+    # dest=src, not `file`: a positional named `file` would shadow global --file
+    sub.add_parser("import-json", help="merge rows from another tracker").add_argument("src")
+    sub.add_parser("path", help="print the resolved store path")
+    return ap
+
+
+def main(argv=None):
+    a = build_parser().parse_args(argv)
+    path = store_path(a.file)
+    try:
+        if a.cmd in (None, "list"):
+            cmd_list(a, path)
+        elif a.cmd == "next":
+            cmd_next(a, path)
+        elif a.cmd == "add":
+            cmd_add(a, path)
+        elif a.cmd in ("done", "reopen", "rm"):
+            cmd_mark(a, path)
+        elif a.cmd == "prio":
+            cmd_prio(a, path)
+        elif a.cmd == "set":
+            cmd_set(a, path)
+        elif a.cmd == "stats":
+            cmd_stats(a, path)
+        elif a.cmd == "archive":
+            cmd_archive(a, path)
+        elif a.cmd == "merge":
+            cmd_merge(a, path)
+        elif a.cmd == "json":
+            cmd_json(a, path)
+        elif a.cmd == "import-json":
+            cmd_import(a, path)
+        elif a.cmd == "path":
+            print(path)
+    except BrokenPipeError:
+        os._exit(0)          # `loose-ends | head` is a normal thing to do
 
 
 if __name__ == "__main__":

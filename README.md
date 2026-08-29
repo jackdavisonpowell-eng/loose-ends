@@ -17,16 +17,18 @@ $ loose-ends add "buy milk" -t errands
 added 1a487c26: buy milk
 
 $ loose-ends add "buy milk" -t errands
-bumped 1a487c26: buy milk          # same text = same item, filed twice
+bumped 1a487c26 (×2): buy milk        # same text = same item, filed twice
 
 $ loose-ends
 
 ## HIGH
-[h] cfff0c5f  ship the portfolio repos  (claude, 2026-08-27) #portfolio
+[h] cfff0c5f     2d  ship the portfolio repos  (claude, 2026-08-25) #portfolio
 
 ## NORMAL
-[n] 1a487c26  buy milk  (claude, 2026-08-27 x2) #errands
--- 2 open item(s)  (/home/you/loose-ends.md)
+[n] 1a487c26  today  buy milk  (claude, 2026-08-27 ×2) #errands
+
+-- 2 open item(s)
+   /home/you/loose-ends.md
 ```
 
 And the file it maintains stays something a human wants to look at:
@@ -39,72 +41,121 @@ And the file it maintains stays something a human wants to look at:
 
 ## Done (1)
 
-- [x] `cfff0c5f` **[high]** ship the portfolio repos — _claude, 2026-08-27 → done 2026-08-27_ #portfolio
+- [x] `cfff0c5f` **[high]** ship the portfolio repos — _claude, 2026-08-25 → done 2026-08-27_ #portfolio
     ↳ four repos + profile readme
 ```
 
-## The part I actually care about
+## The parts I actually care about
 
 **It round-trips through a human.** Type a bare `- [ ] fix the thing` line under
 `## Open` in any editor. The next command parses it, adopts it, and assigns it
 a stable id — derived from a hash of the text, so the same line always gets the
-same id even before anything has been written back. Nothing is lost for being
-in the wrong format, and you never have to learn the format to use the tool.
+same id even before anything has been written back. Add a `## Notes` section of
+your own and the tool writes around it. Nothing is lost for being in the wrong
+format, and you never have to learn the format to use the tool.
+
+**A write never edits an item it wasn't asked to touch.** Every command rewrites
+the whole file, so this is a property that has to be defended, not assumed. It
+has a test: bystander items must come out byte-identical, down to notes that
+repeat a line on purpose.
 
 **Adding the same thing twice is not an error, it is a signal.** Agents forget
 what they already filed. Rather than deduplicate silently or accumulate noise,
 identical text bumps a `×N` counter and merges the tags and details. An item
-filed four times is telling you something.
+filed four times is telling you something, and `loose-ends stats` surfaces it.
 
-**Concurrency is handled where it actually matters.** Writes take an exclusive
-`flock` on a lockfile that deliberately lives outside the synced folder — a
-lock inside a Syncthing directory is a lock that gets replicated to machines it
-does not apply to. Writes then go through a temp file and an atomic `os.replace`,
-so a sync tool watching the directory never sees a half-written list.
+**Sync conflicts are recovered, not just avoided.** Writes take an exclusive
+`flock` on a lockfile that deliberately lives outside the synced folder — a lock
+inside a Syncthing directory is a lock that gets replicated to machines it does
+not apply to. But a lock cannot help across machines: if two boxes write while
+offline, your sync tool drops a `…sync-conflict-….md` next to the list and, by
+default, nobody ever reads it again. So `loose-ends` looks for those copies on
+every write, merges them back in field by field, and renames them aside. The
+merge is order-independent, so two machines that both recover the same pair land
+on identical files. This is the part most one-file tools get wrong.
+
+**It stays short enough to read.** A list of 116 items is a list you stop
+opening. The bare command shows the top slice and tells you what it held back;
+`stats` shows the shape; `next` gives you exactly one thing; `archive` retires
+old finished items to a second file so the live one stays small.
 
 ## Install
 
 ```sh
 git clone https://github.com/jackdavisonpowell-eng/loose-ends
 cd loose-ends
-install -m755 loose-ends ~/.local/bin/
+make install            # or: install -m755 loose-ends ~/.local/bin/
 ```
 
 Python 3.9+, standard library only. Unix-like OS (uses `fcntl` for locking).
+`make test` runs the suite; it needs nothing but Python.
 
 ## Usage
 
 ```sh
-loose-ends                             # open items, highest priority first
-loose-ends list --done                 # what you finished
-loose-ends list -q deploy --details    # search text and details
-loose-ends list --source claude        # only what the agents filed
+loose-ends                             # the top of the list, most urgent first
+loose-ends -a                          # all of it
+loose-ends next                        # one item, with its notes and its id
+
 loose-ends add "text" -p urgent -t infra -d "where to pick up"
+loose-ends add "text" -d -             # read the details from stdin
 loose-ends done a1b2                   # ids may be any unique prefix
 loose-ends prio a1b2 someday
 loose-ends set a1b2 -d "more context" --append
-loose-ends json                        # for scripts and agents
+loose-ends reopen a1b2 / rm a1b2
+
+loose-ends list --done                 # what you finished
+loose-ends list -q deploy --details    # search text and details
+loose-ends list --source claude        # only what the agents filed
+loose-ends --stale                     # open 14+ days, oldest first
+loose-ends --stale 60                  # open 60+ days
+
+loose-ends stats                       # tiers, ages, repeat offenders, tags
+loose-ends archive --days 30           # retire old done items (--dry-run first)
+loose-ends merge                       # adopt sync-conflict copies now
+loose-ends json --all                  # for scripts and agents
+loose-ends path                        # where the list actually is
 ```
 
 Priority tiers, in sort order: `urgent` > `high` > `normal` > `low` > `someday`.
 
-`LOOSE_ENDS_FILE` chooses where the list lives — point it at your notes vault
-and the list shows up as a normal note, frontmatter and all.
+## Where the list lives
+
+In order: `$LOOSE_ENDS_FILE`, then `file =` in `~/.config/loose-ends/config`,
+then `~/loose-ends.md`.
+
+```ini
+# ~/.config/loose-ends/config
+file    = ~/Notes/Infrastructure/Loose Ends.md
+archive = ~/Notes/Infrastructure/Loose Ends Archive.md
+```
+
+Point it at your notes vault and the list shows up as a normal note,
+frontmatter and all. `-f/--file` overrides for one invocation.
 
 ## Wiring it to an agent
 
-The reason this exists. Add a rule to your agent's system prompt or `CLAUDE.md`:
+The reason this exists. Copy [`agent/CLAUDE.md`](agent/CLAUDE.md) into your
+agent's system prompt or project `CLAUDE.md`. The short version:
 
-> Leaving anything half-done, blocked, or "later"? Run
+> **Leaving anything half-done, blocked, or "later"?** Run
 > `loose-ends add "…" -d "where to pick up / what was tried" -t <tag>`
 > before ending the turn.
+> **Asked what's unfinished?** Run `loose-ends` and answer from it.
 
-Then `loose-ends` in the morning is a list of every thread an agent dropped,
-in its own words, with a note on where to resume — instead of you trying to
-remember what four sessions across three machines were each in the middle of.
+Then `loose-ends` in the morning is every thread an agent dropped, in its own
+words, with a note on where to resume — instead of you trying to remember what
+four sessions across three machines were each in the middle of.
 
-`loose-ends json` gives agents a clean read path, and because the store is just
-a file, an agent on another box only needs `ssh box loose-ends add "..."`.
+For Claude Code specifically, [`agent/`](agent/) also ships:
+
+- `agent/skill/SKILL.md` — drop into `.claude/skills/loose-ends/` and the model
+  loads the workflow on demand instead of carrying it in every prompt.
+- `agent/hooks/session-start.sh` — a `SessionStart` hook that opens each session
+  with the few things already outstanding. Once per session, not per turn.
+
+`loose-ends json` is the clean read path for agents, and because the store is
+just a file, an agent on another box only needs `ssh box loose-ends add "..."`.
 
 ## License
 
