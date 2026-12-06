@@ -12,6 +12,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -805,6 +806,15 @@ class TestRegressions(Base):
         self.run_cli("merge")
         self.assert_archive_adopted(copy)
         self.assertIn("dddd0003", self.body(), "merge does not archive anything")
+
+    def test_add_prints_a_parseable_id_whether_it_adds_or_bumps(self):
+        """Scripts (an escalation helper, for one) read the id off `add`. A
+        bump must name the existing id the same way, or the caller loses it."""
+        first = self.run_cli("add", "same question").stdout
+        again = self.run_cli("add", "same question").stdout
+        m = re.match(r"added ([0-9a-f]{6,12}): same question$", first.strip())
+        self.assertTrue(m, first)
+        self.assertRegex(again.strip(), rf"^bumped {m[1]} \(×2\): same question$")
 
 
 if __name__ == "__main__":
