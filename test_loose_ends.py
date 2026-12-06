@@ -542,6 +542,22 @@ class TestRegressions(Base):
         self.assertEqual(body.count("_nothing yet_"), 1, body)
         self.assertIn("keep me", body)
 
+    def test_failed_command_leaves_conflict_copy_in_place(self):
+        """The copy was renamed to .merged on entry, before anything was
+        written. A command that then failed (a mistyped id) dropped its
+        items, and `merge` afterwards reported nothing to merge."""
+        self.run_cli("add", "base")
+        conflict = self.dir / "list.sync-conflict-20260101-120000-ABCDEFG.md"
+        conflict.write_text(
+            "# L\n\n## Open (1)\n\n- [ ] `12341234` from machine B — _c, 2026-01-01_\n",
+            encoding="utf-8")
+        p = self.run_cli("done", "zzzzzzzz", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertTrue(conflict.exists(), "the copy must wait for a command that succeeds")
+        self.run_cli("merge")
+        self.assertIn("from machine B", {i["text"] for i in self.items()})
+        self.assertTrue(Path(str(conflict) + ".merged").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

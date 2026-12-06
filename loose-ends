@@ -356,19 +356,21 @@ def merge_lists(mine, theirs, removed=(), authoritative=()):
 
 
 def adopt_conflicts(path, items):
-    """Fold any sync-conflict copies back in, then rename them aside.
+    """Fold any sync-conflict copies back in. -> (items, notes, copies).
 
     A lock cannot help here: the two writers were never on the same machine.
-    Recovering afterwards is the only thing that actually works."""
-    notes = []
+    Recovering afterwards is the only thing that actually works. The caller
+    renames `copies` aside only AFTER the merged list is safely written: a
+    command that fails part-way must leave the conflict copy where it was."""
+    notes, copies = [], []
     for c in conflict_copies(path):
         theirs, _, _ = read(c)
         before = {i["id"] for i in items}
         items = merge_lists(items, theirs)
         gained = len([i for i in items if i["id"] not in before])
-        os.replace(c, c + ".merged")
+        copies.append(c)
         notes.append(f"merged {os.path.basename(c)} (+{gained} item(s)) -> {os.path.basename(c)}.merged")
-    return items, notes
+    return items, notes, copies
 
 
 # ------------------------------------------------------------------------ lock
@@ -403,7 +405,7 @@ class Store:
     def __enter__(self):
         self._lock = locked(self.path).__enter__()
         self.items, self.preamble, self.extra = read(self.path)
-        self.items, self.notes = adopt_conflicts(self.path, self.items)
+        self.items, self.notes, self.copies = adopt_conflicts(self.path, self.items)
         self.removed, self.authoritative = set(), set()
         return self
 
@@ -416,6 +418,8 @@ class Store:
                     if ln not in self.extra:
                         self.extra.append(ln)
                 write(self.path, items, self.preamble, self.extra)
+                for c in self.copies:          # now safely folded in: set aside
+                    os.replace(c, c + ".merged")
                 for n in self.notes:
                     print(n, file=sys.stderr)
         finally:
