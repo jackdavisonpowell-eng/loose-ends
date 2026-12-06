@@ -719,6 +719,17 @@ class TestRegressions(Base):
         self.assertNotIn("name: loose-ends\n", body)
         self.assertIn("cccc2222", body)
 
+    def test_byte_order_mark_does_not_hide_a_leading_open_heading(self):
+        """Some Windows editors save with a UTF-8 BOM. Before a leading
+        `## Open` it hid the heading, so every item under it was left in the
+        header as plain text."""
+        self.file.write_text("\ufeff## Open\n\n- [ ] typed on windows\n", encoding="utf-8")
+        self.assertEqual(self.by_text("typed on windows")["status"], "open")
+        self.run_cli("add", "another")
+        body = self.body()
+        self.assertEqual(body.count("## Open"), 1)
+        self.assertNotIn("\ufeff", body)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

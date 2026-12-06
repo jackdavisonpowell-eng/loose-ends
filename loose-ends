@@ -217,7 +217,9 @@ def parse(body, default_header=HEADER):
     """
     pre, items, extra, cur, ids = [], [], [], None, set()
     section, seen = None, False
-    for ln in body.splitlines():
+    # a UTF-8 BOM (some Windows editors add one) glued to a leading `## Open`
+    # hid the heading, and every item under it with it
+    for ln in body.lstrip("\ufeff").splitlines():
         if ln.startswith("## "):
             name = ln[3:].strip().lower()
             seen, cur = True, None
