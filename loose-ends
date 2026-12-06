@@ -245,7 +245,11 @@ def parse(body):
                 "text": m["text"].strip(),
                 "details": "",
                 "source": (m["source"] or "user").strip(),
-                "status": "done" if (m["x"] != " " or section == "done") else "open",
+                # The box is the truth for a tracked item: unticking one under
+                # Done (one click in Obsidian) reopens it. Only a bare,
+                # never-tracked line takes its status from the section.
+                "status": "done" if (m["x"] != " " or (section == "done" and not m["id"]))
+                          else "open",
                 "priority": m["prio"] or "normal",
                 "tags": [x for t in (m["tags"] or "").split() for x in t[1:].split(",") if x],
                 "count": int(m["count"] or 1),
@@ -254,6 +258,8 @@ def parse(body):
             }
             if cur["status"] == "done" and not cur["done_at"]:
                 cur["done_at"] = _today()
+            elif cur["status"] == "open":
+                cur["done_at"] = ""
             items.append(cur)
             continue
         d = _DETAIL.match(ln)

@@ -629,6 +629,23 @@ class TestRegressions(Base):
         self.run_cli("import-json", str(src))
         self.assertEqual(len(self.items()), 3, "re-import stays idempotent")
 
+    def test_unticking_a_done_item_by_hand_reopens_it(self):
+        """Ticking a box under Open marks it done, but unticking one under
+        Done was ignored and the next write ticked it again."""
+        self.file.write_text(
+            "# L\n\n## Open (0)\n\n## Done (1)\n\n"
+            "- [ ] `abcdef12` reopen me — _c, 2026-01-01 → done 2026-01-02_\n",
+            encoding="utf-8")
+        it = self.by_text("reopen me")
+        self.assertEqual((it["status"], it["done_at"]), ("open", ""))
+        self.run_cli("add", "trigger a rewrite")
+        self.assertIn("- [ ] `abcdef12` reopen me — _c, 2026-01-01_", self.body())
+
+    def test_bare_line_under_done_is_still_done(self):
+        self.file.write_text("# L\n\n## Done (1)\n\n- [ ] logged after the fact\n",
+                             encoding="utf-8")
+        self.assertEqual(self.by_text("logged after the fact")["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
