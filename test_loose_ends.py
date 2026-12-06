@@ -665,6 +665,23 @@ class TestRegressions(Base):
         got = {i["text"]: i["status"] for i in self.items()}
         self.assertEqual(got, {"a": "open", "b": "done", "c": "done"})
 
+    def test_symlinked_store_is_written_through_not_replaced(self):
+        """The atomic os.replace() landed on the symlink itself, turning it into
+        a plain file. Every later write went there, never to the synced target."""
+        real = self.dir / "synced" / "real.md"
+        real.parent.mkdir()
+        real.write_text("# L\n\n## Open (0)\n", encoding="utf-8")
+        self.file.symlink_to(real)
+        self.run_cli("add", "through the link")
+        self.assertTrue(self.file.is_symlink(), "the link must survive a write")
+        self.assertIn("through the link", real.read_text(encoding="utf-8"))
+        # a conflict copy next to the real file is found via the link too
+        (real.parent / "real.sync-conflict-20260101-120000-ABCDEFG.md").write_text(
+            "# L\n\n## Open (1)\n\n- [ ] `12341234` from the other box — _c, 2026-01-01_\n",
+            encoding="utf-8")
+        self.run_cli("merge")
+        self.assertIn("from the other box", real.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

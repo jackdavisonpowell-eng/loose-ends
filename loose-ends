@@ -192,7 +192,9 @@ def archive_path(main):
 
 
 def conflict_copies(main):
-    """Files a sync tool left behind when two machines wrote at once."""
+    """Files a sync tool left behind when two machines wrote at once. They
+    sit next to the real file, wherever a symlinked store path points."""
+    main = os.path.realpath(main)
     stem, ext = os.path.splitext(main)
     pats = [f"{glob.escape(stem)}.sync-conflict-*{ext}",      # Syncthing
             f"{glob.escape(stem)} (conflicted copy*{ext}",     # Dropbox
@@ -338,6 +340,10 @@ def write(path, items, preamble, extra=()):
     parts += [_fmt(i) for i in opn] or [EMPTY_OPEN]
     parts += ["", f"## Done ({len(done)})", ""]
     parts += [_fmt(i) for i in done] or [EMPTY_DONE]
+    # Write through a symlinked store path. os.replace() on the link itself
+    # would swap it for a plain file, and the synced target would silently
+    # stop receiving updates.
+    path = os.path.realpath(path)
     tail = [l for l in extra if l.strip()]
     if tail:
         if not tail[0].startswith("## "):
@@ -430,7 +436,7 @@ class locked:
     def __init__(self, path):
         self.lock = os.path.join(
             os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
-            "loose-ends." + hashlib.sha1(os.path.abspath(path).encode()).hexdigest()[:8] + ".lock")
+            "loose-ends." + hashlib.sha1(os.path.realpath(path).encode()).hexdigest()[:8] + ".lock")
 
     def __enter__(self):
         os.makedirs(os.path.dirname(self.lock), exist_ok=True)
