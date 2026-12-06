@@ -682,6 +682,16 @@ class TestRegressions(Base):
         self.run_cli("merge")
         self.assertIn("from the other box", real.read_text(encoding="utf-8"))
 
+    def test_bump_keeps_a_new_note_that_is_a_substring_of_an_old_one(self):
+        """The bump skipped any new details found anywhere inside the old ones
+        as a substring, so a short, different note was silently dropped."""
+        self.run_cli("add", "flaky deploy", "-d", "restart did not help")
+        self.run_cli("add", "flaky deploy", "-d", "restart")
+        self.run_cli("add", "flaky deploy", "-d", "restart did not help")
+        it = self.by_text("flaky deploy")
+        self.assertEqual(it["count"], 3)
+        self.assertEqual(it["details"], "restart did not help\nrestart")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

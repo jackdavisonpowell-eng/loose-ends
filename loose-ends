@@ -576,8 +576,13 @@ def cmd_add(a, path):
         for it in s.items:
             if it["status"] == "open" and _norm(it["text"]) == _norm(text):
                 it["count"] = it.get("count", 1) + 1
-                if details and details not in (it["details"] or ""):
-                    it["details"] = (it["details"] + "\n" + details).strip()
+                # line by line, not a substring test: a short new note that
+                # happens to appear inside an older line must still be kept
+                have = {l.strip() for l in (it["details"] or "").splitlines()}
+                new = [l.strip() for l in (details or "").splitlines()
+                       if l.strip() and l.strip() not in have]
+                if new:
+                    it["details"] = "\n".join([it["details"] or ""] + new).strip()
                 for t in tags:
                     if t not in it["tags"]:
                         it["tags"].append(t)
