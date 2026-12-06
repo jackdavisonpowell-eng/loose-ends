@@ -113,6 +113,34 @@ def _norm(text):
     return re.sub(r"\s+", " ", (text or "").strip().lower())
 
 
+_LINEBREAKS = re.compile("[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]+")
+
+
+def _one_line(s):
+    """Item text must stay on one physical line. str.splitlines() breaks on
+    \r, \x0b, \x0c, \x1c-\x1e, \x85 and \u2028/9 as well as \n, so replacing
+    only \n let a pasted \r split an item in two."""
+    return _LINEBREAKS.sub(" ", str(s or "")).strip()
+
+
+def _clean_tags(tags):
+    """Tags are written as ` #tag` and must read back as tags. A tag the line
+    pattern cannot match (`#infra` -> `##infra`, `two words`, `c++`) made the
+    whole line unparseable, so its metadata was swallowed into the text."""
+    out = []
+    for t in tags or []:
+        for x in str(t).split(","):
+            x = re.sub(r"[^\w./-]+", "-", x.strip().lstrip("#").strip())
+            if x and x not in out:
+                out.append(x)
+    return out
+
+
+def _clean_source(s):
+    # written as `_source, date_`; a comma there breaks the parse the same way
+    return re.sub(r"\s*,\s*", " ", _one_line(s)).strip() or "user"
+
+
 def _days_since(iso):
     try:
         return (dt.date.today() - dt.date.fromisoformat(iso[:10])).days
@@ -265,13 +293,13 @@ def read(path, default_header=HEADER):
 def _fmt(it):
     x = "x" if it["status"] == "done" else " "
     prio = f"**[{it['priority']}]** " if it["priority"] in TIERS and it["priority"] != "normal" else ""
-    when = f" — _{it['source']}, {it['created_at']}"
+    when = f" — _{_clean_source(it['source'])}, {it['created_at']}"
     if it["status"] == "done":
         when += f" → done {it['done_at'] or _today()}"
     when += "_"
-    tags = "".join(f" #{t}" for t in it["tags"] if t)
+    tags = "".join(f" #{t}" for t in _clean_tags(it["tags"]))
     cnt = f" ×{it['count']}" if it.get("count", 1) > 1 else ""
-    out = [f"- [{x}] `{it['id']}` {prio}{it['text']}{when}{tags}{cnt}"]
+    out = [f"- [{x}] `{it['id']}` {prio}{_one_line(it['text'])}{when}{tags}{cnt}"]
     for dl in (it.get("details") or "").splitlines():
         if dl.strip():
             out.append(f"    ↳ {dl.strip()}")
@@ -517,13 +545,14 @@ def cmd_add(a, path):
     details = a.details
     if details == "-":
         details = sys.stdin.read().strip()
+    text, tags = _one_line(a.text), _clean_tags(a.tag)
     with Store(path) as s:
         for it in s.items:
-            if it["status"] == "open" and _norm(it["text"]) == _norm(a.text):
+            if it["status"] == "open" and _norm(it["text"]) == _norm(text):
                 it["count"] = it.get("count", 1) + 1
                 if details and details not in (it["details"] or ""):
                     it["details"] = (it["details"] + "\n" + details).strip()
-                for t in a.tag:
+                for t in tags:
                     if t not in it["tags"]:
                         it["tags"].append(t)
                 if RANK.get(a.priority, 2) < RANK.get(it["priority"], 2):
@@ -531,9 +560,9 @@ def cmd_add(a, path):
                 s.authoritative.add(it["id"])
                 print(f"bumped {it['id']} (×{it['count']}): {it['text']}")
                 return
-        it = {"id": _new_id(a.text), "text": a.text.strip().replace("\n", " "),
-              "details": details or "", "source": a.source, "status": "open",
-              "priority": a.priority, "tags": list(dict.fromkeys(a.tag)), "count": 1,
+        it = {"id": _new_id(text), "text": text,
+              "details": details or "", "source": _clean_source(a.source), "status": "open",
+              "priority": a.priority, "tags": tags, "count": 1,
               "created_at": _today(), "done_at": ""}
         s.items.append(it)
         s.authoritative.add(it["id"])
@@ -570,11 +599,11 @@ def cmd_set(a, path):
     with Store(path) as s:
         it = s.find(a.id)
         if a.text:
-            it["text"] = a.text.strip().replace("\n", " ")
+            it["text"] = _one_line(a.text)
         if a.details is not None:
             d = sys.stdin.read().strip() if a.details == "-" else a.details
             it["details"] = (it["details"] + "\n" + d).strip() if a.append else d.strip()
-        for t in a.tag:
+        for t in _clean_tags(a.tag):
             if t not in it["tags"]:
                 it["tags"].append(t)
         s.authoritative.add(it["id"])
@@ -680,12 +709,12 @@ def cmd_import(a, path):
                     tags = [t for t in tags.split(",") if t]
             tags = [x for t in tags for x in str(t).split(",") if x]
             it = {"id": r.get("id") or _new_id(r.get("text", "")),
-                  "text": (r.get("text") or "").strip().replace("\n", " "),
+                  "text": _one_line(r.get("text")),
                   "details": (r.get("details") or "").strip(),
-                  "source": r.get("source") or "user",
+                  "source": _clean_source(r.get("source")),
                   "status": "done" if r.get("status") == "done" else "open",
                   "priority": r.get("priority") if r.get("priority") in TIERS else "normal",
-                  "tags": [str(t) for t in tags], "count": int(r.get("count") or 1),
+                  "tags": _clean_tags(tags), "count": int(r.get("count") or 1),
                   "created_at": str(r.get("created_at") or _today())[:10],
                   "done_at": str(r.get("done_at") or "")[:10]}
             s.items.append(it)

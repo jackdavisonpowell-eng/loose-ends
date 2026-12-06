@@ -558,6 +558,38 @@ class TestRegressions(Base):
         self.assertIn("from machine B", {i["text"] for i in self.items()})
         self.assertTrue(Path(str(conflict) + ".merged").exists())
 
+    def test_tags_that_do_not_fit_the_line_format_are_cleaned(self):
+        """`-t "#infra"` was written as `##infra`; the line no longer parsed,
+        so the `— _source, date_` metadata was swallowed into the item text."""
+        self.run_cli("add", "hash tag", "-t", "#infra")
+        self.run_cli("add", "spaced tag", "-t", "two words")
+        ident = self.add("set tag")
+        self.run_cli("set", ident, "--tag", "c++")
+        self.run_cli("add", "trigger a rewrite")
+        for text, tags in (("hash tag", ["infra"]), ("spaced tag", ["two-words"]),
+                           ("set tag", ["c-"])):
+            it = self.by_text(text)          # StopIteration if the text was mangled
+            self.assertEqual(it["tags"], tags)
+            self.assertEqual(it["source"], "claude")
+
+    def test_source_with_a_comma_round_trips(self):
+        self.run_cli("add", "from a tool", "--source", "bot, v2")
+        self.run_cli("add", "trigger a rewrite")
+        it = self.by_text("from a tool")
+        self.assertEqual(it["source"], "bot v2")
+
+    def test_any_line_break_in_text_is_flattened(self):
+        """Only \\n was replaced. str.splitlines() also splits on \\r and \\u2028,
+        so a pasted carriage return cut the item in two and its tail ended
+        up as stray prose under `## Notes`."""
+        self.run_cli("add", "first half\rsecond half")
+        self.run_cli("add", "para graph")
+        self.run_cli("add", "trigger a rewrite")
+        texts = {i["text"] for i in self.items()}
+        self.assertIn("first half second half", texts)
+        self.assertIn("para graph", texts)
+        self.assertNotIn("## Notes", self.body())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
