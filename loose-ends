@@ -480,6 +480,11 @@ class Store:
             self._lock.__exit__()
 
     def find(self, ident):
+        # "" is a prefix of every id: `done "$ID"` with an empty variable
+        # closed whichever item happened to be the only one on the list
+        ident = ident.strip().strip("`").lower()
+        if not ident:
+            sys.exit("empty id")
         hits = [i for i in self.items if i["id"] == ident]
         if not hits:
             hits = [i for i in self.items if i["id"].startswith(ident)]

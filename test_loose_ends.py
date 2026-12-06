@@ -692,6 +692,19 @@ class TestRegressions(Base):
         self.assertEqual(it["count"], 3)
         self.assertEqual(it["details"], "restart did not help\nrestart")
 
+    def test_empty_id_matches_nothing(self):
+        """"" is a prefix of every id, so `done ""` (an unset shell variable)
+        closed the item whenever exactly one was on the list."""
+        self.add("the only item")
+        p = self.run_cli("done", "", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.by_text("the only item")["status"], "open")
+
+    def test_id_pasted_with_backticks_or_uppercase_still_matches(self):
+        ident = self.add("copy pasted id")
+        self.run_cli("done", f"`{ident.upper()}`")
+        self.assertEqual(self.by_text("copy pasted id")["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
