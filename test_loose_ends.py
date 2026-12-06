@@ -646,6 +646,25 @@ class TestRegressions(Base):
                              encoding="utf-8")
         self.assertEqual(self.by_text("logged after the fact")["status"], "done")
 
+    def test_a_section_that_only_starts_with_open_or_done_is_left_alone(self):
+        """`## Open questions` matched as the Open section by prefix: its
+        heading was dropped and its checkboxes became tasks."""
+        notes = ("## Open questions\n\n- [ ] is this a task? no, a question\n\n"
+                 "## Done right\n\nsome principles\n")
+        self.file.write_text(f"# L\n\n## Open (0)\n\n## Done (0)\n\n{notes}", encoding="utf-8")
+        self.assertEqual(self.items(), [])
+        self.run_cli("add", "real task")
+        body = self.body()
+        for ln in notes.splitlines():
+            self.assertIn(ln, body)
+        self.assertEqual([i["text"] for i in self.items()], ["real task"])
+
+    def test_tool_headings_still_parse(self):
+        self.file.write_text("# L\n\n## Open\n\n- [ ] a\n\n## Done (12)\n\n- [x] b\n\n"
+                             "## Archive\n\n- [x] c\n", encoding="utf-8")
+        got = {i["text"]: i["status"] for i in self.items()}
+        self.assertEqual(got, {"a": "open", "b": "done", "c": "done"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

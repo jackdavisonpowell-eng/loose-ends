@@ -94,6 +94,9 @@ _ITEM = re.compile(
     r"(?P<tags>(?: #[\w.,/-]+)*)"
     r"(?: ×(?P<count>\d+))?\s*$")
 _DETAIL = re.compile(r"^\s{2,}(?:↳ ?)?(?P<d>.*)$")
+# "## Open (3)", "## Done", "## Archive" -- but not "## Open questions": a
+# prefix match took over a human's own section and dropped its heading.
+_SECTION = re.compile(r"(open|done|archive)\s*(?:\(\d*\))?")
 EMPTY_OPEN, EMPTY_DONE = "_nothing open_", "_nothing yet_"
 PLACEHOLDERS = (EMPTY_OPEN, EMPTY_DONE)
 
@@ -216,8 +219,9 @@ def parse(body):
         if ln.startswith("## "):
             name = ln[3:].strip().lower()
             seen, cur = True, None
-            if name.startswith(("open", "done", "archive")):
-                section = "done" if name.startswith(("done", "archive")) else "open"
+            kind = _SECTION.fullmatch(name)
+            if kind:
+                section = "open" if kind[1] == "open" else "done"
             else:
                 section = None
                 extra.append(ln)
