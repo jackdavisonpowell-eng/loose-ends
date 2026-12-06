@@ -208,7 +208,7 @@ def conflict_copies(main):
 
 
 # ------------------------------------------------------------------ parse/write
-def parse(body):
+def parse(body, default_header=HEADER):
     """-> (items, preamble, extra).
 
     preamble = everything above the first '## ' heading, kept verbatim.
@@ -278,7 +278,10 @@ def parse(body):
             # stray prose inside Open/Done. Preserve it verbatim instead of
             # silently folding it into whichever item happened to precede it.
             extra.append(ln)
-    preamble = "\n".join(pre).rstrip("\n") + "\n\n" if pre else HEADER
+    # an empty (or blank) file has no header of its own: give it the one its
+    # caller asked for, not always the live list's
+    blank = not pre or (not seen and not any(l.strip() for l in pre))
+    preamble = default_header if blank else "\n".join(pre).rstrip("\n") + "\n\n"
     return items, preamble, _drop_empty_notes(extra)
 
 
@@ -307,7 +310,7 @@ def _drop_empty_notes(extra):
 def read(path, default_header=HEADER):
     try:
         with open(path, encoding="utf-8") as f:
-            return parse(f.read())
+            return parse(f.read(), default_header)
     except OSError:
         return [], default_header, []
 

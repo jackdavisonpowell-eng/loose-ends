@@ -705,6 +705,20 @@ class TestRegressions(Base):
         self.run_cli("done", f"`{ident.upper()}`")
         self.assertEqual(self.by_text("copy pasted id")["status"], "done")
 
+    def test_empty_archive_file_gets_the_archive_header(self):
+        """An archive file that existed but was empty (touched, or emptied by
+        hand) was stamped with the live list's header and frontmatter."""
+        self.file.write_text(
+            f"# L\n\n## Done (1)\n\n- [x] `cccc2222` old — _c, {days_ago(90)} → done {days_ago(60)}_\n",
+            encoding="utf-8")
+        arch = self.dir / "list Archive.md"
+        arch.write_text("", encoding="utf-8")
+        self.run_cli("archive", "--days", "30")
+        body = arch.read_text(encoding="utf-8")
+        self.assertIn("name: loose-ends-archive", body)
+        self.assertNotIn("name: loose-ends\n", body)
+        self.assertIn("cccc2222", body)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
