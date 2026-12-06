@@ -590,6 +590,45 @@ class TestRegressions(Base):
         self.assertIn("para graph", texts)
         self.assertNotIn("## Notes", self.body())
 
+    def test_identical_handwritten_lines_get_distinct_ids(self):
+        """Both bare lines hashed to the same stable id: `done` on it said
+        "ambiguous" forever, and the file kept both under one id."""
+        self.file.write_text("# L\n\n## Open (2)\n\n- [ ] fix sink\n- [ ] fix sink\n",
+                             encoding="utf-8")
+        ids = [i["id"] for i in self.items()]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(len(set(ids)), 2, ids)
+        self.assertEqual(ids, [i["id"] for i in self.items()], "ids must be stable across reads")
+        self.run_cli("done", ids[0])
+        self.assertEqual(sorted(i["status"] for i in self.items()), ["done", "open"])
+
+    def test_pasted_line_with_a_duplicate_id_is_addressable(self):
+        self.file.write_text(
+            "# L\n\n## Open (2)\n\n- [ ] `abcdef12` original — _c, 2026-01-01_\n"
+            "- [ ] `abcdef12` copy I edited — _c, 2026-01-01_\n", encoding="utf-8")
+        self.run_cli("done", "abcdef12")
+        self.assertEqual(self.by_text("original")["status"], "done")
+        self.assertEqual(self.by_text("copy I edited")["status"], "open")
+
+    def test_import_with_foreign_or_repeated_ids(self):
+        """Numeric ids from another tracker were written as `42`, which is not
+        an id to the parser, so the line read back with `42` in its text.
+        Two rows with one id were both written under it."""
+        src = self.dir / "rows.json"
+        src.write_text(json.dumps([
+            {"id": 42, "text": "numeric id"},
+            {"id": "ABC-7", "text": "jira id"},
+            {"id": "bbbb2222", "text": "first"},
+            {"id": "bbbb2222", "text": "second"},
+        ]), encoding="utf-8")
+        self.run_cli("import-json", str(src))
+        items = self.items()
+        texts = sorted(i["text"] for i in items)
+        self.assertEqual(texts, ["first", "jira id", "numeric id"])
+        self.assertEqual(len({i["id"] for i in items}), 3)
+        self.run_cli("import-json", str(src))
+        self.assertEqual(len(self.items()), 3, "re-import stays idempotent")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

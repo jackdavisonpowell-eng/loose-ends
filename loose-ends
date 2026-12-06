@@ -210,7 +210,7 @@ def parse(body):
     extra    = whole sections that are neither Open nor Done, kept verbatim so
                notes a human added to the file are never eaten by the tool.
     """
-    pre, items, extra, cur = [], [], [], None
+    pre, items, extra, cur, ids = [], [], [], None, set()
     section, seen = None, False
     for ln in body.splitlines():
         if ln.startswith("## "):
@@ -230,8 +230,18 @@ def parse(body):
             continue
         m = _ITEM.match(ln)
         if m and (m["id"] or m["text"].strip()):
+            ident = m["id"] or _new_id(m["text"], stable=True)
+            n = 0
+            while ident in ids:
+                # two identical hand-typed lines hash to one id, and a pasted
+                # line keeps its id. Either way neither copy could ever be
+                # addressed again ("ambiguous"). Give the later one its own id,
+                # derived from its position so every reader agrees on it.
+                n += 1
+                ident = _new_id(f"{ident}\0{m['text']}\0{n}", stable=True)
+            ids.add(ident)
             cur = {
-                "id": m["id"] or _new_id(m["text"], stable=True),
+                "id": ident,
                 "text": m["text"].strip(),
                 "details": "",
                 "source": (m["source"] or "user").strip(),
@@ -699,8 +709,14 @@ def cmd_import(a, path):
         have = {i["id"] for i in s.items}
         n = 0
         for r in rows:
-            if r.get("id") in have:
+            rid = str(r.get("id") or "").strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{6,12}", rid):
+                # another tracker's id (`42`, `ABC-7`) cannot be written as
+                # ours: the line would read back with it glued into the text
+                rid = _new_id(f"{r.get('id')}\0{r.get('text', '')}", stable=True)
+            if rid in have:
                 continue
+            have.add(rid)
             tags = r.get("tags") or []
             if isinstance(tags, str):
                 try:
@@ -708,7 +724,7 @@ def cmd_import(a, path):
                 except ValueError:
                     tags = [t for t in tags.split(",") if t]
             tags = [x for t in tags for x in str(t).split(",") if x]
-            it = {"id": r.get("id") or _new_id(r.get("text", "")),
+            it = {"id": rid,
                   "text": _one_line(r.get("text")),
                   "details": (r.get("details") or "").strip(),
                   "source": _clean_source(r.get("source")),
