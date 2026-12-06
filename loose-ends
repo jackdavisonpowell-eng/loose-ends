@@ -27,7 +27,8 @@ The file stays hand-editable. Write a bare `- [ ] something` line under
 "## Open" in any editor and the next command adopts it and assigns it an id.
 
 Where the list lives, in order: $LOOSE_ENDS_FILE, then `file =` in
-~/.config/loose-ends/config, then ~/loose-ends.md.
+~/.config/loose-ends/config (a relative path there is relative to your home
+directory), then ~/loose-ends.md.
 
 Standard library only.
 """
@@ -171,8 +172,18 @@ def _config():
             for ln in f:
                 ln = ln.strip()
                 if ln and not ln.startswith("#") and "=" in ln:
-                    k, v = ln.split("=", 1)
-                    out[k.strip()] = os.path.expanduser(v.strip().strip("\"'"))
+                    k, v = (x.strip() for x in ln.split("=", 1))
+                    q = v[:1]
+                    if q in ("'", '"') and v.find(q, 1) > 0:
+                        v = v[1:v.find(q, 1)]          # quoted: a # inside is kept
+                    else:                             # `file = x.md  # comment`
+                        v = re.split(r"\s#", v, maxsplit=1)[0].strip().strip("\"'")
+                    v = os.path.expanduser(v)
+                    if k in ("file", "archive") and v and not os.path.isabs(v):
+                        # relative to home, like the ~/loose-ends.md default:
+                        # relative to the cwd, every directory got its own list
+                        v = os.path.join(os.path.expanduser("~"), v)
+                    out[k] = v
     except OSError:
         pass
     return out

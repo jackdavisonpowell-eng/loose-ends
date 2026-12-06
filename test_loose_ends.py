@@ -744,6 +744,31 @@ class TestRegressions(Base):
         self.add("tagged by number", "-t", "2027")
         self.assertEqual(self.by_text("tagged by number")["tags"], ["2027"])
 
+    def config_path(self, text):
+        """-> what `path` resolves to under this config, run from another cwd."""
+        cfg = self.dir / "cfg" / "loose-ends"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "config").write_text(text, encoding="utf-8")
+        e = self.env()
+        del e["LOOSE_ENDS_FILE"]
+        e["HOME"] = str(self.dir / "home")
+        elsewhere = self.dir / "elsewhere"
+        elsewhere.mkdir(exist_ok=True)
+        return subprocess.run([sys.executable, str(SCRIPT), "path"], env=e, cwd=elsewhere,
+                              capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_relative_config_path_is_relative_to_home_not_the_cwd(self):
+        """`file = Notes/list.md` pointed at a different file in every
+        directory the command was run from."""
+        self.assertEqual(self.config_path("file = Notes/list.md\n"),
+                         str(self.dir / "home" / "Notes" / "list.md"))
+
+    def test_inline_comment_in_config_is_stripped(self):
+        self.assertEqual(self.config_path("file = ~/list.md   # the shared one\n"),
+                         str(self.dir / "home" / "list.md"))
+        self.assertEqual(self.config_path('file = "~/C# notes.md"  # quoted keeps its #\n'),
+                         str(self.dir / "home" / "C# notes.md"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

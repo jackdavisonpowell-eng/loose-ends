@@ -130,6 +130,10 @@ file    = ~/Notes/Infrastructure/Loose Ends.md
 archive = ~/Notes/Infrastructure/Loose Ends Archive.md
 ```
 
+A relative path in the config is taken relative to your home directory, never
+the directory you happen to run the command from. `#` starts a comment, at the
+start of a line or after a space; quote a path that contains ` #` itself.
+
 Point it at your notes vault and the list shows up as a normal note,
 frontmatter and all. `-f/--file` overrides for one invocation.
 
