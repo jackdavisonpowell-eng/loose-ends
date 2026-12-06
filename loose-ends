@@ -237,8 +237,9 @@ def parse(body, default_header=HEADER):
             extra.append(ln)
             continue
         m = _ITEM.match(ln)
-        if m and (m["id"] or m["text"].strip()):
-            ident = m["id"] or _new_id(m["text"], stable=True)
+        text, tags = _split_tags(m) if m else ("", [])
+        if m and (m["id"] or text.strip()):
+            ident = m["id"] or _new_id(text, stable=True)
             n = 0
             while ident in ids:
                 # two identical hand-typed lines hash to one id, and a pasted
@@ -246,11 +247,11 @@ def parse(body, default_header=HEADER):
                 # addressed again ("ambiguous"). Give the later one its own id,
                 # derived from its position so every reader agrees on it.
                 n += 1
-                ident = _new_id(f"{ident}\0{m['text']}\0{n}", stable=True)
+                ident = _new_id(f"{ident}\0{text}\0{n}", stable=True)
             ids.add(ident)
             cur = {
                 "id": ident,
-                "text": m["text"].strip(),
+                "text": text.strip(),
                 "details": "",
                 "source": (m["source"] or "user").strip(),
                 # The box is the truth for a tracked item: unticking one under
@@ -259,7 +260,7 @@ def parse(body, default_header=HEADER):
                 "status": "done" if (m["x"] != " " or (section == "done" and not m["id"]))
                           else "open",
                 "priority": m["prio"] or "normal",
-                "tags": [x for t in (m["tags"] or "").split() for x in t[1:].split(",") if x],
+                "tags": [x for t in tags for x in t[1:].split(",") if x],
                 "count": int(m["count"] or 1),
                 "created_at": m["created"] or _today(),
                 "done_at": m["done"] or "",
@@ -285,6 +286,22 @@ def parse(body, default_header=HEADER):
     blank = not pre or (not seen and not any(l.strip() for l in pre))
     preamble = default_header if blank else "\n".join(pre).rstrip("\n") + "\n\n"
     return items, preamble, _drop_empty_notes(extra)
+
+
+def _split_tags(m):
+    """-> (text, ["#tag", ...]) for a matched item line.
+
+    A line the tool wrote has its metadata between text and tags, so every
+    trailing `#word` there is a tag. A hand-typed line has nothing to separate
+    them, and `fix issue #42` means issue 42: a numeric-only `#N` stays in the
+    text, along with everything before it."""
+    text, tags = m["text"], (m["tags"] or "").split()
+    if not m["created"]:
+        num = [n for n, t in enumerate(tags) if re.fullmatch(r"#[\d,]+", t)]
+        if num:
+            k = num[-1] + 1
+            text, tags = " ".join([text] + tags[:k]).strip(), tags[k:]
+    return text, tags
 
 
 def _drop_empty_notes(extra):

@@ -730,6 +730,20 @@ class TestRegressions(Base):
         self.assertEqual(body.count("## Open"), 1)
         self.assertNotIn("\ufeff", body)
 
+    def test_a_trailing_issue_number_on_a_hand_typed_line_stays_text(self):
+        """`- [ ] fix issue #42` read `#42` as a tag and cut it off the text."""
+        self.file.write_text("## Open\n\n- [ ] fix issue #42\n- [ ] see #7 #infra\n",
+                             encoding="utf-8")
+        self.assertEqual(self.by_text("fix issue #42")["tags"], [])
+        self.assertEqual(self.by_text("see #7")["tags"], ["infra"])
+        self.run_cli("add", "something else")           # persists both lines
+        self.assertEqual(self.by_text("fix issue #42")["tags"], [])
+        self.assertIn("fix issue #42 — _user", self.body())
+
+    def test_a_numeric_tag_the_tool_wrote_still_reads_back_as_a_tag(self):
+        self.add("tagged by number", "-t", "2027")
+        self.assertEqual(self.by_text("tagged by number")["tags"], ["2027"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
