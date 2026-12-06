@@ -769,6 +769,43 @@ class TestRegressions(Base):
         self.assertEqual(self.config_path('file = "~/C# notes.md"  # quoted keeps its #\n'),
                          str(self.dir / "home" / "C# notes.md"))
 
+    def seed_archive_conflict(self):
+        """-> the conflict copy. The archive holds one item; another machine's
+        copy of it holds a different one."""
+        self.file.write_text(
+            f"# L\n\n## Done (1)\n\n- [x] `dddd0003` to archive — _c, {days_ago(90)} → done {days_ago(60)}_\n",
+            encoding="utf-8")
+        (self.dir / "list Archive.md").write_text(
+            f"## Done (1)\n\n- [x] `dddd0001` archived here — _c, {days_ago(99)} → done {days_ago(98)}_\n",
+            encoding="utf-8")
+        copy = self.dir / "list Archive.sync-conflict-20260101-120000-ABCDEFG.md"
+        copy.write_text(
+            f"## Done (1)\n\n- [x] `dddd0002` archived elsewhere — _c, {days_ago(99)} → done {days_ago(97)}_\n",
+            encoding="utf-8")
+        return copy
+
+    def assert_archive_adopted(self, copy):
+        arch = (self.dir / "list Archive.md").read_text(encoding="utf-8")
+        self.assertIn("dddd0001", arch)
+        self.assertIn("dddd0002", arch, "the other machine's archived item was lost")
+        self.assertFalse(copy.exists())
+        self.assertTrue(Path(str(copy) + ".merged").exists())
+
+    def test_archive_sync_conflict_is_merged_by_archive(self):
+        """Only the live list's conflict copies were ever adopted. An archive
+        conflict copy sat there forever and its items never came back."""
+        copy = self.seed_archive_conflict()
+        self.run_cli("archive", "--days", "30")
+        self.assert_archive_adopted(copy)
+        self.assertIn("dddd0003", (self.dir / "list Archive.md").read_text(encoding="utf-8"))
+
+    def test_archive_sync_conflict_is_merged_by_merge(self):
+        copy = self.seed_archive_conflict()
+        self.assertIn("sync-conflict", self.run_cli().stderr, "list warns about it")
+        self.run_cli("merge")
+        self.assert_archive_adopted(copy)
+        self.assertIn("dddd0003", self.body(), "merge does not archive anything")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

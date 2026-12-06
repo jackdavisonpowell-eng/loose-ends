@@ -72,7 +72,8 @@ offline, your sync tool drops a `…sync-conflict-….md` next to the list and, 
 default, nobody ever reads it again. So `loose-ends` looks for those copies on
 every write, merges them back in field by field, and renames them aside. The
 merge is order-independent, so two machines that both recover the same pair land
-on identical files. This is the part most one-file tools get wrong.
+on identical files. The archive file gets the same treatment whenever `archive`
+or `merge` runs. This is the part most one-file tools get wrong.
 
 **It stays short enough to read.** A list of 116 items is a list you stop
 opening. The bare command shows the top slice and tells you what it held back;

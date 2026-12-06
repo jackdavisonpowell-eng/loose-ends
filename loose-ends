@@ -581,7 +581,7 @@ def cmd_list(a, path):
     else:
         print(f"-- {len(sel)} {status} item(s)")
     print(f"   {path}")
-    pending = conflict_copies(path)
+    pending = conflict_copies(path) + conflict_copies(archive_path(path))
     if pending:
         print(f"!! {len(pending)} sync-conflict copy(s) waiting — run `loose-ends merge`", file=sys.stderr)
 
@@ -731,21 +731,38 @@ def cmd_archive(a, path):
     with Store(path) as s:
         move = [i for i in s.items if i["status"] == "done" and (i["done_at"] or _today()) < cutoff]
         ids = {i["id"] for i in move}
-        old, pre, extra = read(arch, ARCHIVE_HEADER)
-        write(arch, merge_lists(old, move), pre, extra)
+        write_archive(arch, move)
         s.items = [i for i in s.items if i["id"] not in ids]
         s.removed |= ids
         print(f"archived {len(move)} item(s) -> {arch}")
 
 
+def write_archive(arch, move=()):
+    """Add `move` to the archive, folding in the archive's own sync-conflict
+    copies on the way: the archive is synced too, and its copies were never
+    read. Copies are set aside only after the merged archive is written."""
+    old, pre, extra = read(arch, ARCHIVE_HEADER)
+    old, notes, copies = adopt_conflicts(arch, old)
+    write(arch, merge_lists(old, list(move)), pre, extra)
+    for c in copies:
+        os.replace(c, c + ".merged")
+    for n in notes:
+        print(n, file=sys.stderr)
+
+
 def cmd_merge(a, path):
-    pending = conflict_copies(path)
-    if not pending:
-        print("no sync-conflict copies alongside the list.")
+    pending, arch = conflict_copies(path), archive_path(path)
+    arch_pending = conflict_copies(arch)
+    if not pending and not arch_pending:
+        print("no sync-conflict copies alongside the list or its archive.")
         return
-    with Store(path):
-        pass          # entering the store adopts and reports them
-    print(f"merged {len(pending)} conflict copy(s).")
+    if pending:
+        with Store(path):
+            pass          # entering the store adopts and reports them
+    if arch_pending:
+        with locked(path):
+            write_archive(arch)
+    print(f"merged {len(pending) + len(arch_pending)} conflict copy(s).")
 
 
 def cmd_json(a, path):
