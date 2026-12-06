@@ -94,6 +94,8 @@ _ITEM = re.compile(
     r"(?P<tags>(?: #[\w.,/-]+)*)"
     r"(?: ×(?P<count>\d+))?\s*$")
 _DETAIL = re.compile(r"^\s{2,}(?:↳ ?)?(?P<d>.*)$")
+EMPTY_OPEN, EMPTY_DONE = "_nothing open_", "_nothing yet_"
+PLACEHOLDERS = (EMPTY_OPEN, EMPTY_DONE)
 
 
 def _today():
@@ -220,12 +222,36 @@ def parse(body):
         if d and cur is not None and d["d"].strip():
             cur["details"] = (cur["details"] + "\n" + d["d"].strip()).strip()
             continue
+        if ln.strip() in PLACEHOLDERS:
+            continue      # our own "empty section" marker; write() re-adds it
         if ln.strip():
             # stray prose inside Open/Done. Preserve it verbatim instead of
             # silently folding it into whichever item happened to precede it.
             extra.append(ln)
     preamble = "\n".join(pre).rstrip("\n") + "\n\n" if pre else HEADER
-    return items, preamble, extra
+    return items, preamble, _drop_empty_notes(extra)
+
+
+def _drop_empty_notes(extra):
+    """Remove `## Notes` headings with nothing under them. write() invents that
+    heading for stray prose; older versions also filed the empty-section
+    placeholders there, one more copy on every write. Heal those files."""
+    out, i = [], 0
+    while i < len(extra):
+        ln = extra[i]
+        if ln.strip() == "## Notes":
+            j = i + 1
+            while j < len(extra) and not extra[j].startswith("## "):
+                if extra[j].strip() and extra[j].strip() not in PLACEHOLDERS:
+                    break
+                j += 1
+            else:
+                i = j                  # nothing but blanks/placeholders: drop it
+                continue
+        if ln.strip() not in PLACEHOLDERS:
+            out.append(ln)
+        i += 1
+    return out
 
 
 def read(path, default_header=HEADER):
@@ -261,9 +287,9 @@ def write(path, items, preamble, extra=()):
     done = sorted([i for i in items if i["status"] == "done"],
                   key=lambda i: (i["done_at"], i["created_at"]), reverse=True)
     parts = [preamble.rstrip("\n"), "", f"## Open ({len(opn)})", ""]
-    parts += [_fmt(i) for i in opn] or ["_nothing open_"]
+    parts += [_fmt(i) for i in opn] or [EMPTY_OPEN]
     parts += ["", f"## Done ({len(done)})", ""]
-    parts += [_fmt(i) for i in done] or ["_nothing yet_"]
+    parts += [_fmt(i) for i in done] or [EMPTY_DONE]
     tail = [l for l in extra if l.strip()]
     if tail:
         if not tail[0].startswith("## "):

@@ -519,5 +519,29 @@ class TestConfig(Base):
         self.assertTrue((self.dir / "custom-archive.md").exists())
 
 
+class TestRegressions(Base):
+    """One test per bug found after 1.0.0. Each failed before its fix."""
+
+    def test_empty_section_placeholders_do_not_pile_up(self):
+        """An empty Done section wrote `_nothing yet_`, the next read filed it as
+        stray prose, and every write after that added another `## Notes` copy."""
+        for n in range(4):
+            self.run_cli("add", f"item {n}")
+        body = self.body()
+        self.assertEqual(body.count("_nothing yet_"), 1, body)
+        self.assertNotIn("## Notes", body)
+
+    def test_already_piled_up_placeholders_are_healed(self):
+        self.file.write_text(
+            "# L\n\n## Open (0)\n\n_nothing open_\n\n## Done (0)\n\n_nothing yet_\n\n"
+            "## Notes\n\n_nothing yet_\n## Notes\n\n_nothing yet_\n## Notes\n\nkeep me\n",
+            encoding="utf-8")
+        self.run_cli("add", "x")
+        body = self.body()
+        self.assertEqual(body.count("## Notes"), 1, body)
+        self.assertEqual(body.count("_nothing yet_"), 1, body)
+        self.assertIn("keep me", body)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
