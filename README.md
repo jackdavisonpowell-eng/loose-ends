@@ -182,6 +182,9 @@ For Claude Code specifically, [`agent/`](agent/) also ships:
 
 - `agent/skill/SKILL.md` — drop into `.claude/skills/loose-ends/` and the model
   loads the workflow on demand instead of carrying it in every prompt.
+- `agent/commands/loose-ends-run.md` — a `/loose-ends-run` command: works every
+  `--who agent` item, closes each with the output of its check, and ends with
+  one report plus the `decide` questions. Drop into `.claude/commands/`.
 - `agent/hooks/session-start.sh` — a `SessionStart` hook that opens each session
   with the few things already outstanding. Once per session, not per turn.
 
