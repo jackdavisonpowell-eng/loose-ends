@@ -54,7 +54,8 @@ End with one short report:
   answerable in a few words. Include questions from your own triage.
 - **List now:** the `loose-ends stats` who counts, before and after.
 
-If `loose-ends-notify` is on the PATH, also send the questions there
-(`loose-ends-notify < questions.txt`) so they reach the user's phone. When the user answers,
+Then run `command -v loose-ends-notify`. If it prints a path, send the questions there so they
+reach the user's phone (`loose-ends-notify < questions.txt`) and say in the report that you did;
+if it fails, say so. Don't skip this step silently. When the user answers,
 write each answer into that item's notes, flip it to `--who agent` (or close it if the answer
 was "no"), and it is fair game for the next run.
