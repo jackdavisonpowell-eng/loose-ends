@@ -8,20 +8,32 @@ the other exists.
 
   loose-ends                          # what is open, most urgent first
   loose-ends next                     # the single next thing, with its notes
-  loose-ends add "text" [-d details] [-p urgent|high|normal|low|someday]
+  loose-ends add "text" --who agent|decide|human --done-when "how we'd prove it"
+                        [-d details] [-p urgent|high|normal|low|someday]
                         [-t tag ...] [--source claude]
-  loose-ends done ID [ID ...]         # ids may be any unique prefix
+  loose-ends done ID [ID ...] --proof "output, commit, version..."
   loose-ends reopen|rm ID [ID ...]
   loose-ends prio ID [ID ...] TIER
   loose-ends set ID [-t "new text"] [-d "details"] [--append] [--tag t ...]
+                    [--who W] [--done-when "..."]
   loose-ends list [--done] [--all] [-n N] [--source S] [-q text] [--tag t]
-                  [--details] [--stale [DAYS]]
+                  [--who agent|decide|human|none] [--details] [--stale [DAYS]]
   loose-ends stats                    # where the list actually stands
   loose-ends archive [--days 30]      # retire old done items to a second file
   loose-ends merge                    # adopt sync-conflict copies, lose nothing
   loose-ends json [--done] [--all]    # for scripts and agents
   loose-ends import-json FILE         # merge rows from another tracker
   loose-ends path | --version
+
+Every item says WHO can finish it and HOW we'd prove it's done, so an agent
+told to "clear the list" only works items it can really finish, and can't
+close one without proof:
+  agent    an agent can finish it alone
+  decide   needs one answer from the human; an agent asks, it doesn't guess
+  human    needs the human's hands (buy, drive, email, unplug); agents skip it
+`done when:` and `proof:` live as notes under the item. A new item without a
+who and a done-when is refused; `done` without --proof is refused. Ticking the
+box in an editor still works: that's the human's call.
 
 The file stays hand-editable. Write a bare `- [ ] something` line under
 "## Open" in any editor and the next command adopts it and assigns it an id.
@@ -34,7 +46,6 @@ Standard library only.
 """
 import argparse
 import datetime as dt
-import fcntl
 import glob
 import hashlib
 import json
@@ -42,7 +53,13 @@ import os
 import re
 import sys
 
-__version__ = "1.0.0"
+try:
+    import fcntl
+except ImportError:      # Windows
+    fcntl = None
+    import msvcrt
+
+__version__ = "1.1.0"
 
 TIERS = ["urgent", "high", "normal", "low", "someday"]
 RANK = {t: n for n, t in enumerate(TIERS)}
@@ -50,6 +67,11 @@ TIER_LABEL = {"urgent": "URGENT — this week / blocking", "high": "HIGH", "norm
               "low": "LOW — parked, cheap, or blocked on something else",
               "someday": "SOMEDAY — ideas"}
 TIER_COLOR = {"urgent": "1;31", "high": "1;33", "normal": "0", "low": "2", "someday": "2;34"}
+
+# Who can finish an item. Most restrictive first: when two copies disagree,
+# "human" wins, so a sync merge never hands an agent something a human kept.
+WHO = ["human", "decide", "agent"]
+WHEN, PROOF = "done when:", "proof:"
 
 # How many open items a bare `loose-ends` prints before it starts summarising.
 # A list you cannot read in one screen is a list you stop reading.
@@ -89,6 +111,7 @@ Nothing here is open. `loose-ends archive --days N` moves more in.
 _ITEM = re.compile(
     r"^- \[(?P<x>[ xX])\] (?:`(?P<id>[0-9a-f]{6,12})` )?"
     r"(?:\*\*\[(?P<prio>urgent|high|normal|low|someday)\]\*\* )?"
+    r"(?:\((?P<who>human|decide|agent)\) )?"
     r"(?P<text>.*?)"
     r"(?: — _(?P<source>[^,]+?), (?P<created>\d{4}-\d{2}-\d{2})"
     r"(?: → done (?P<done>\d{4}-\d{2}-\d{2}))?_)?"
@@ -183,7 +206,7 @@ def _config():
                         # relative to home, like the ~/loose-ends.md default:
                         # relative to the cwd, every directory got its own list
                         v = os.path.join(os.path.expanduser("~"), v)
-                    out[k] = v
+                    out[k] = os.path.normpath(v) if v else v
     except OSError:
         pass
     return out
@@ -271,6 +294,7 @@ def parse(body, default_header=HEADER):
                 "status": "done" if (m["x"] != " " or (section == "done" and not m["id"]))
                           else "open",
                 "priority": m["prio"] or "normal",
+                "who": m["who"] or "",
                 "tags": [x for t in tags for x in t[1:].split(",") if x],
                 "count": int(m["count"] or 1),
                 "created_at": m["created"] or _today(),
@@ -348,6 +372,7 @@ def read(path, default_header=HEADER):
 def _fmt(it):
     x = "x" if it["status"] == "done" else " "
     prio = f"**[{it['priority']}]** " if it["priority"] in TIERS and it["priority"] != "normal" else ""
+    prio += f"({it['who']}) " if it.get("who") in WHO else ""
     when = f" — _{_clean_source(it['source'])}, {it['created_at']}"
     if it["status"] == "done":
         when += f" → done {it['done_at'] or _today()}"
@@ -359,6 +384,21 @@ def _fmt(it):
         if dl.strip():
             out.append(f"    ↳ {dl.strip()}")
     return "\n".join(out)
+
+
+def field(it, label):
+    """The last `label` note under an item ('done when:', 'proof:'), or ''."""
+    for ln in reversed((it.get("details") or "").splitlines()):
+        if ln.strip().lower().startswith(label):
+            return ln.strip()[len(label):].strip()
+    return ""
+
+
+def set_field(it, label, value):
+    """Replace every `label` note with one new line (value '' just removes)."""
+    keep = [ln for ln in (it.get("details") or "").splitlines()
+            if not ln.strip().lower().startswith(label)]
+    it["details"] = "\n".join(keep + ([f"{label} {_one_line(value)}"] if value.strip() else [])).strip()
 
 
 def _sort_open(items):
@@ -404,6 +444,8 @@ def merge_item(a, b):
     out["priority"] = min(a["priority"], b["priority"],
                           key=lambda p: RANK.get(p, 2))
     out["count"] = max(a.get("count", 1), b.get("count", 1))
+    whos = [w for w in (a.get("who"), b.get("who")) if w in WHO]
+    out["who"] = min(whos, key=WHO.index) if whos else ""
     out["tags"] = list(a["tags"]) + [t for t in b["tags"] if t not in a["tags"]]
     # keep a's notes verbatim — including any lines it repeats on purpose — and
     # append only what b actually adds. Deduplicating a against itself would
@@ -474,11 +516,18 @@ class locked:
     def __enter__(self):
         os.makedirs(os.path.dirname(self.lock), exist_ok=True)
         self.f = open(self.lock, "w")
-        fcntl.flock(self.f, fcntl.LOCK_EX)
+        if fcntl:
+            fcntl.flock(self.f, fcntl.LOCK_EX)
+        else:
+            msvcrt.locking(self.f.fileno(), msvcrt.LK_LOCK, 1)   # retries ~10 s, then raises
         return self
 
     def __exit__(self, *a):
-        fcntl.flock(self.f, fcntl.LOCK_UN)
+        if fcntl:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+        else:
+            self.f.seek(0)
+            msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
         self.f.close()
 
 
@@ -527,8 +576,10 @@ class Store:
 
 
 # -------------------------------------------------------------------- selection
-def select(items, status="open", source=None, query=None, tag=None, stale=None):
+def select(items, status="open", source=None, query=None, tag=None, stale=None, who=None):
     out = [i for i in items if i["status"] == status]
+    if who:
+        out = [i for i in out if (i.get("who") or "none") == who]
     if source:
         out = [i for i in out if i["source"] == source]
     if query:
@@ -552,7 +603,8 @@ def _line(it):
     tags = "".join(f" #{t}" for t in it["tags"])
     age = _age(it["done_at"] if it["status"] == "done" else it["created_at"])
     head = _color(f"[{it['priority'][0]}] {it['id']}", TIER_COLOR.get(it["priority"], "0"))
-    return f"{head}  {age:>5}  {it['text']}  ({it['source']}, {it['created_at']}{cnt}){tags}"
+    who = f"{it.get('who') or '?':<6}"
+    return f"{head}  {who}  {age:>5}  {it['text']}  ({it['source']}, {it['created_at']}{cnt}){tags}"
 
 
 # ------------------------------------------------------------------- commands
@@ -560,8 +612,8 @@ def cmd_list(a, path):
     items, _, _ = read(path)
     status = "done" if getattr(a, "done", False) else "open"
     stale = getattr(a, "stale", None)
-    sel = select(items, status, a.source, a.query, a.tag, stale)
-    filtered = any([a.source, a.query, a.tag, stale is not None, status == "done"])
+    sel = select(items, status, a.source, a.query, a.tag, stale, a.who)
+    filtered = any([a.source, a.query, a.tag, a.who, stale is not None, status == "done"])
     limit = a.limit or (None if (a.all or filtered) else DEFAULT_LIMIT)
     shown, last = sel[:limit] if limit else sel, None
     for it in shown:
@@ -588,7 +640,7 @@ def cmd_list(a, path):
 
 def cmd_next(a, path):
     items, _, _ = read(path)
-    sel = select(items, "open", a.source, a.query, a.tag)
+    sel = select(items, "open", a.source, a.query, a.tag, who=a.who)
     if not sel:
         print("nothing open.")
         return
@@ -600,7 +652,10 @@ def cmd_next(a, path):
     tags = " ".join(f"#{t}" for t in it["tags"])
     print(f"\nfiled by {it['source']} {_age(it['created_at'])} ago"
           + (f" ×{it['count']}" if it.get("count", 1) > 1 else "") + (f"  {tags}" if tags else ""))
-    print(f"done:  loose-ends done {it['id']}")
+    print(f"who:   {it.get('who') or 'not set (loose-ends set ' + it['id'] + ' --who ...)'}")
+    if not field(it, WHEN):
+        print(f"!! no 'done when' yet: loose-ends set {it['id']} --done-when \"...\"")
+    print(f"done:  loose-ends done {it['id']} --proof \"...\"")
     if len(sel) > 1:
         print(f"-- {len(sel) - 1} other open item(s)")
 
@@ -614,6 +669,10 @@ def cmd_add(a, path):
         for it in s.items:
             if it["status"] == "open" and _norm(it["text"]) == _norm(text):
                 it["count"] = it.get("count", 1) + 1
+                if a.who and not it.get("who"):
+                    it["who"] = a.who
+                if a.done_when and not field(it, WHEN):
+                    set_field(it, WHEN, a.done_when)
                 # line by line, not a substring test: a short new note that
                 # happens to appear inside an older line must still be kept
                 have = {l.strip() for l in (it["details"] or "").splitlines()}
@@ -629,21 +688,33 @@ def cmd_add(a, path):
                 s.authoritative.add(it["id"])
                 print(f"bumped {it['id']} (×{it['count']}): {it['text']}")
                 return
+        # the gate: a loose end nobody can finish, or nobody can prove finished,
+        # is exactly what rots on the list or gets ticked off as busywork
+        missing = [f for f, v in (("--who agent|decide|human", a.who),
+                                  ('--done-when "how we\'d prove it\'s finished"', (a.done_when or "").strip()))
+                   if not v]
+        if missing:
+            sys.exit("refused: a new loose end needs " + " and ".join(missing))
         it = {"id": _new_id(text), "text": text,
               "details": details or "", "source": _clean_source(a.source), "status": "open",
-              "priority": a.priority, "tags": tags, "count": 1,
+              "priority": a.priority, "who": a.who, "tags": tags, "count": 1,
               "created_at": _today(), "done_at": ""}
+        set_field(it, WHEN, a.done_when)
         s.items.append(it)
         s.authoritative.add(it["id"])
         print(f"added {it['id']}: {it['text']}")
 
 
 def cmd_mark(a, path):
+    if a.cmd == "done" and not (getattr(a, "proof", None) or "").strip():
+        sys.exit('refused: `done` needs --proof "..." (command output, commit, version, '
+                 "or what the human said). Saying it's done isn't proof.")
     with Store(path) as s:
         for ident in a.ids:
             it = s.find(ident)
             if a.cmd == "done":
                 it["status"], it["done_at"] = "done", _today()
+                set_field(it, PROOF, a.proof)
             elif a.cmd == "reopen":
                 it["status"], it["done_at"] = "open", ""
             else:
@@ -675,6 +746,10 @@ def cmd_set(a, path):
         for t in _clean_tags(a.tag):
             if t not in it["tags"]:
                 it["tags"].append(t)
+        if a.who:
+            it["who"] = a.who
+        if a.done_when is not None:
+            set_field(it, WHEN, a.done_when)
         s.authoritative.add(it["id"])
         print(f"set: {it['id']} {it['text'][:90]}")
 
@@ -695,6 +770,14 @@ def cmd_stats(a, path):
         print(f"\n  oldest open   {ages[0]}d")
         print(f"  median age    {ages[len(ages) // 2]}d")
         print(f"  older than 14d  {sum(1 for d in ages if d >= 14)}")
+    print()
+    for w in WHO + [""]:
+        n = sum(1 for i in opn if (i.get("who") or "") == w)
+        if n:
+            print(f"  {(w or 'who not set').rjust(11)}  {n:>4}")
+    nowhen = sum(1 for i in opn if not field(i, WHEN))
+    if nowhen:
+        print(f"  no 'done when'  {nowhen}  (an agent can't clear these: `loose-ends list --details`)")
     rec = sum(1 for i in done if _days_since(i["done_at"]) <= 7)
     print(f"  closed in 7d  {rec}")
     refiled = [i for i in opn if i.get("count", 1) > 1]
@@ -771,8 +854,11 @@ def cmd_json(a, path):
         sel = select(items, "open", a.source) + select(items, "done", a.source)
     else:
         sel = select(items, "done" if a.done else "open", a.source)
+    if a.who:
+        sel = [i for i in sel if (i.get("who") or "none") == a.who]
     for i in sel:
         i["age_days"] = _days_since(i["created_at"])
+        i["done_when"], i["proof"] = field(i, WHEN), field(i, PROOF)
     print(json.dumps({"file": path, "count": len(sel), "items": sel}, indent=1, ensure_ascii=False))
 
 
@@ -825,6 +911,7 @@ def build_parser():
     ap.add_argument("-n", "--limit", type=int, help="show at most N items")
     ap.add_argument("--details", action="store_true", help="include the ↳ notes")
     ap.add_argument("-q", "--query"), ap.add_argument("--tag"), ap.add_argument("--source")
+    ap.add_argument("--who", choices=WHO + ["none"], help="who can finish it (none = not set yet)")
     ap.add_argument("--done", action="store_true")
     ap.add_argument("--stale", nargs="?", type=int, const=14, metavar="DAYS",
                     help="only items open at least DAYS (default 14), oldest first")
@@ -836,23 +923,31 @@ def build_parser():
         p.add_argument("--details", action="store_true"); p.add_argument("-a", "--all", action="store_true")
         p.add_argument("-n", "--limit", type=int)
         p.add_argument("--stale", nargs="?", type=int, const=14, metavar="DAYS")
+        p.add_argument("--who", choices=WHO + ["none"], help="who can finish it (none = not set yet)")
         return p
 
     listish(sub.add_parser("list", help="filter and search the list"))
     p = sub.add_parser("next", help="the single next thing to do")
     p.add_argument("--source"); p.add_argument("-q", "--query"); p.add_argument("--tag")
+    p.add_argument("--who", choices=WHO + ["none"], help="who can finish it (none = not set yet)")
     p = sub.add_parser("add", help="file a loose end")
+    p.add_argument("--who", choices=WHO, help="who can finish it (required for a new item)")
+    p.add_argument("--done-when", help="how we'd prove it's finished (required for a new item)")
     p.add_argument("text"); p.add_argument("-d", "--details", help="'-' reads stdin")
     p.add_argument("-p", "--priority", default="normal", choices=TIERS)
     p.add_argument("-t", "--tag", action="append", default=[])
     p.add_argument("--source", default="claude")
     for c in ("done", "reopen", "rm"):
-        sub.add_parser(c, help=f"{c} one or more items").add_argument("ids", nargs="+")
+        p = sub.add_parser(c, help=f"{c} one or more items")
+        p.add_argument("ids", nargs="+")
+        if c == "done":
+            p.add_argument("--proof", help="required: output, commit, version, or the human's words")
     p = sub.add_parser("prio", help="re-rank items")
     p.add_argument("ids", nargs="+"); p.add_argument("tier", choices=TIERS)
     p = sub.add_parser("set", help="edit text, details or tags")
     p.add_argument("id"); p.add_argument("-t", "--text"); p.add_argument("-d", "--details")
     p.add_argument("--append", action="store_true"); p.add_argument("--tag", action="append", default=[])
+    p.add_argument("--who", choices=WHO); p.add_argument("--done-when")
     sub.add_parser("stats", help="where the list actually stands")
     p = sub.add_parser("archive", help="retire old done items to a second file")
     p.add_argument("--days", type=int, default=30); p.add_argument("--dry-run", action="store_true")
@@ -860,6 +955,7 @@ def build_parser():
     p = sub.add_parser("json", help="machine-readable output")
     p.add_argument("--done", action="store_true"); p.add_argument("--source")
     p.add_argument("-a", "--all", action="store_true")
+    p.add_argument("--who", choices=WHO + ["none"], help="who can finish it (none = not set yet)")
     # dest=src, not `file`: a positional named `file` would shadow global --file
     sub.add_parser("import-json", help="merge rows from another tracker").add_argument("src")
     sub.add_parser("path", help="print the resolved store path")

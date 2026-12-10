@@ -10,22 +10,26 @@ between machines — and neither side needs to know the other exists. The file i
 the API.
 
 ```
-$ loose-ends add "ship the portfolio repos" -p high -t portfolio -d "four repos + profile readme"
+$ loose-ends add "ship the portfolio repos" -p high -t portfolio --who agent \
+    --done-when "all four repos public on GitHub" -d "four repos + profile readme"
 added cfff0c5f: ship the portfolio repos
 
-$ loose-ends add "buy milk" -t errands
+$ loose-ends add "buy milk" -t errands --who human --done-when "milk in the fridge"
 added 1a487c26: buy milk
 
 $ loose-ends add "buy milk" -t errands
 bumped 1a487c26 (×2): buy milk        # same text = same item, filed twice
 
+$ loose-ends add "fix the flaky deploy"
+refused: a new loose end needs --who agent|decide|human and --done-when "how we'd prove it's finished"
+
 $ loose-ends
 
 ## HIGH
-[h] cfff0c5f     2d  ship the portfolio repos  (claude, 2026-08-25) #portfolio
+[h] cfff0c5f  agent       2d  ship the portfolio repos  (claude, 2026-08-25) #portfolio
 
 ## NORMAL
-[n] 1a487c26  today  buy milk  (claude, 2026-08-27 ×2) #errands
+[n] 1a487c26  human    today  buy milk  (claude, 2026-08-27 ×2) #errands
 
 -- 2 open item(s)
    /home/you/loose-ends.md
@@ -36,16 +40,29 @@ And the file it maintains stays something a human wants to look at:
 ```markdown
 ## Open (2)
 
-- [ ] `1a487c26` buy milk — _claude, 2026-08-27_ #errands ×2
+- [ ] `1a487c26` (human) buy milk — _claude, 2026-08-27_ #errands ×2
+    ↳ done when: milk in the fridge
 - [ ] `73c5f503` a line typed by hand in an editor — _user, 2026-08-27_
 
 ## Done (1)
 
-- [x] `cfff0c5f` **[high]** ship the portfolio repos — _claude, 2026-08-25 → done 2026-08-27_ #portfolio
+- [x] `cfff0c5f` **[high]** (agent) ship the portfolio repos — _claude, 2026-08-25 → done 2026-08-27_ #portfolio
     ↳ four repos + profile readme
+    ↳ done when: all four repos public on GitHub
+    ↳ proof: gh repo list shows all four, visibility PUBLIC
 ```
 
 ## The parts I actually care about
+
+**An agent can clear it without faking it.** Tell an agent "clear my loose
+ends" and the easy failure is busywork: it ticks off whatever is simplest, or
+closes things by declaring them done. So every item says who can finish it
+(`agent`, `decide` = needs one answer from you, `human` = needs your hands)
+and how you'd prove it's finished. A new item without both is refused, and
+`done` without `--proof` is refused. An agent works `list --who agent` only,
+closes each item with the output of its check, and hands you the `decide`
+questions at the end. When two synced copies disagree on who, `human` wins,
+so a merge never hands an agent something you kept for yourself.
 
 **It round-trips through a human.** Type a bare `- [ ] fix the thing` line under
 `## Open` in any editor. The next command parses it, adopts it, and assigns it
@@ -88,7 +105,7 @@ cd loose-ends
 make install            # or: install -m755 loose-ends ~/.local/bin/
 ```
 
-Python 3.9+, standard library only. Unix-like OS (uses `fcntl` for locking).
+Python 3.9+, standard library only. Linux, macOS and Windows (on Windows run it as `python loose-ends`).
 `make test` runs the suite; it needs nothing but Python.
 
 ## Usage
@@ -98,9 +115,10 @@ loose-ends                             # the top of the list, most urgent first
 loose-ends -a                          # all of it
 loose-ends next                        # one item, with its notes and its id
 
-loose-ends add "text" -p urgent -t infra -d "where to pick up"
-loose-ends add "text" -d -             # read the details from stdin
-loose-ends done a1b2                   # ids may be any unique prefix
+loose-ends add "text" --who agent --done-when "the check" -p urgent -t infra -d "where to pick up"
+loose-ends add "text" --who human --done-when "the check" -d -   # details from stdin
+loose-ends done a1b2 --proof "what the check showed"             # ids: any unique prefix
+loose-ends set a1b2 --who decide --done-when "a better check"
 loose-ends prio a1b2 someday
 loose-ends set a1b2 -d "more context" --append
 loose-ends reopen a1b2 / rm a1b2
@@ -108,10 +126,12 @@ loose-ends reopen a1b2 / rm a1b2
 loose-ends list --done                 # what you finished
 loose-ends list -q deploy --details    # search text and details
 loose-ends list --source claude        # only what the agents filed
+loose-ends list --who agent --details  # what an agent may work on, with checks
+loose-ends list --who none             # not triaged yet
 loose-ends --stale                     # open 14+ days, oldest first
 loose-ends --stale 60                  # open 60+ days
 
-loose-ends stats                       # tiers, ages, repeat offenders, tags
+loose-ends stats                       # tiers, who, ages, repeat offenders, tags
 loose-ends archive --days 30           # retire old done items (--dry-run first)
 loose-ends merge                       # adopt sync-conflict copies now
 loose-ends json --all                  # for scripts and agents
@@ -119,6 +139,9 @@ loose-ends path                        # where the list actually is
 ```
 
 Priority tiers, in sort order: `urgent` > `high` > `normal` > `low` > `someday`.
+Who: `agent` (an agent finishes it alone), `decide` (needs one answer from you),
+`human` (needs your hands). Lines from older versions, or typed by hand, have no
+who until you `set` one; they still list and sort as before.
 
 ## Where the list lives
 
@@ -144,9 +167,12 @@ The reason this exists. Copy [`agent/CLAUDE.md`](agent/CLAUDE.md) into your
 agent's system prompt or project `CLAUDE.md`. The short version:
 
 > **Leaving anything half-done, blocked, or "later"?** Run
-> `loose-ends add "…" -d "where to pick up / what was tried" -t <tag>`
+> `loose-ends add "…" --who agent|decide|human --done-when "<check>" -d "where to pick up / what was tried" -t <tag>`
 > before ending the turn.
+> **Finished one?** `loose-ends done <id> --proof "<what the check showed>"`.
 > **Asked what's unfinished?** Run `loose-ends` and answer from it.
+> **Told to clear the list?** Only `--who agent` items, prove each one, ask the
+> `decide` questions at the end, never touch `human` items.
 
 Then `loose-ends` in the morning is every thread an agent dropped, in its own
 words, with a note on where to resume — instead of you trying to remember what

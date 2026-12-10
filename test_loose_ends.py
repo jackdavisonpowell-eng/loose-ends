@@ -54,7 +54,15 @@ class Base(unittest.TestCase):
                  NO_COLOR="1")
         return e
 
-    def run_cli(self, *args, check=True, stdin=None):
+    def run_cli(self, *args, check=True, stdin=None, strict=False):
+        # Most tests aren't about the who / done-when / proof gate: fill it in
+        # for them. strict=True runs the command exactly as written.
+        args = list(args)
+        if not strict and args[:1] == ["add"]:
+            args += [] if "--who" in args else ["--who", "agent"]
+            args += [] if "--done-when" in args else ["--done-when", "the test says so"]
+        if not strict and args[:1] == ["done"] and "--proof" not in args:
+            args += ["--proof", "test"]
         p = subprocess.run([sys.executable, str(SCRIPT), *args], env=self.env(),
                            capture_output=True, text=True, input=stdin)
         if check and p.returncode != 0:
@@ -114,7 +122,7 @@ class TestBasics(Base):
 
     def test_details_and_stdin(self):
         ident = self.run_cli("add", "with notes", "-d", "-", stdin="line one\nline two\n").stdout.split()[1].rstrip(":")
-        self.assertEqual(self.by_text("with notes")["details"], "line one\nline two")
+        self.assertEqual(self.by_text("with notes")["details"], "line one\nline two\ndone when: the test says so")
         self.run_cli("set", ident, "-d", "line three", "--append")
         self.assertIn("line three", self.by_text("with notes")["details"])
         self.assertIn("    ↳ line one", self.body())
@@ -520,6 +528,73 @@ class TestConfig(Base):
         self.assertTrue((self.dir / "custom-archive.md").exists())
 
 
+class TestWhoAndProof(Base):
+    """The rules that stop an agent clearing the list with busywork."""
+
+    def test_new_item_needs_who_and_done_when(self):
+        for extra in ([], ["--who", "agent"], ["--done-when", "x"], ["--who", "agent", "--done-when", "  "]):
+            p = self.run_cli("add", "vague thing", *extra, check=False, strict=True)
+            self.assertNotEqual(p.returncode, 0, extra)
+            self.assertIn("refused", p.stderr)
+        self.assertFalse(self.file.exists() and "vague thing" in self.body())
+
+    def test_add_stores_who_and_done_when(self):
+        self.run_cli("add", "deploy the app", "--who", "agent", "--done-when", "the server reports v2.3.1", strict=True)
+        it = self.by_text("deploy the app")
+        self.assertEqual((it["who"], it["done_when"]), ("agent", "the server reports v2.3.1"))
+        self.assertIn("(agent) deploy the app", self.body())
+        self.assertIn("↳ done when: the server reports v2.3.1", self.body())
+
+    def test_bump_needs_no_gate_and_fills_gaps(self):
+        self.file.write_text("## Open\n- [ ] old hand-typed thing\n", encoding="utf-8")
+        self.run_cli("add", "old hand-typed thing", strict=True)          # bump: allowed bare
+        self.run_cli("add", "old hand-typed thing", "--who", "human", "--done-when", "tires done", strict=True)
+        it = self.by_text("old hand-typed thing")
+        self.assertEqual((it["who"], it["done_when"], it["count"]), ("human", "tires done", 3))
+
+    def test_done_needs_proof_and_keeps_it(self):
+        ident = self.add("ship it")
+        p = self.run_cli("done", ident, check=False, strict=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.by_text("ship it")["status"], "open")
+        self.run_cli("done", ident, "--proof", "commit abc123", strict=True)
+        it = self.by_text("ship it")
+        self.assertEqual((it["status"], it["proof"]), ("done", "commit abc123"))
+
+    def test_filter_by_who(self):
+        self.add("a1", "--who", "agent")
+        self.add("j1", "--who", "human")
+        self.file.write_text(re.sub(r"## Open \(\d+\)\n", "## Open\n- [ ] untriaged\n", self.body(), count=1),
+                             encoding="utf-8")
+        out = self.run_cli("list", "--who", "agent").stdout
+        self.assertIn("a1", out); self.assertNotIn("j1", out); self.assertNotIn("untriaged", out)
+        self.assertIn("untriaged", self.run_cli("list", "--who", "none").stdout)
+        ids = [i["text"] for i in json.loads(self.run_cli("json", "--who", "human").stdout)["items"]]
+        self.assertEqual(ids, ["j1"])
+        self.assertIn("j1", self.run_cli("next", "--who", "human").stdout)
+
+    def test_set_who_and_done_when_replaces(self):
+        ident = self.add("x", "--done-when", "first")
+        self.run_cli("set", ident, "--who", "decide", "--done-when", "second")
+        it = self.by_text("x")
+        self.assertEqual((it["who"], it["done_when"]), ("decide", "second"))
+        self.assertEqual(self.body().count("done when:"), 1)
+
+    def test_merge_keeps_most_restrictive_who(self):
+        base = {"id": "a1b2c3d4", "text": "t", "details": "", "source": "c", "status": "open",
+                "priority": "normal", "tags": [], "count": 1, "created_at": TODAY, "done_at": ""}
+        a, b = dict(base, who="agent"), dict(base, who="human")
+        self.assertEqual(le.merge_item(a, b)["who"], "human")
+        self.assertEqual(le.merge_item(b, a)["who"], "human")
+        self.assertEqual(le.merge_item(dict(base, who=""), a)["who"], "agent")
+
+    def test_old_lines_still_parse(self):
+        self.file.write_text("## Open\n- [ ] `abcdef12` **[high]** legacy item — _claude, 2026-11-01_ #x\n",
+                             encoding="utf-8")
+        it = self.by_text("legacy item")
+        self.assertEqual((it["who"], it["priority"], it["tags"]), ("", "high", ["x"]))
+
+
 class TestRegressions(Base):
     """One test per bug found after 1.0.0. Each failed before its fix."""
 
@@ -691,7 +766,7 @@ class TestRegressions(Base):
         self.run_cli("add", "flaky deploy", "-d", "restart did not help")
         it = self.by_text("flaky deploy")
         self.assertEqual(it["count"], 3)
-        self.assertEqual(it["details"], "restart did not help\nrestart")
+        self.assertEqual(it["details"], "restart did not help\ndone when: the test says so\nrestart")
 
     def test_empty_id_matches_nothing(self):
         """"" is a prefix of every id, so `done ""` (an unset shell variable)
@@ -752,7 +827,7 @@ class TestRegressions(Base):
         (cfg / "config").write_text(text, encoding="utf-8")
         e = self.env()
         del e["LOOSE_ENDS_FILE"]
-        e["HOME"] = str(self.dir / "home")
+        e["HOME"] = e["USERPROFILE"] = str(self.dir / "home")   # Windows reads USERPROFILE
         elsewhere = self.dir / "elsewhere"
         elsewhere.mkdir(exist_ok=True)
         return subprocess.run([sys.executable, str(SCRIPT), "path"], env=e, cwd=elsewhere,
